@@ -17,8 +17,9 @@ Includes an **optional Japanese translation & scanlation engine** that can gener
   - Fixes EXIF rotation tags and RGBA/palette transparency (pure white background).
   - Maximum visual clarity: 100% quality with zero chroma subsampling (`subsampling=0`).
 
-- **✨ 300 DPI High-Resolution PDF Re-Rendering**:
+- **✨ 300 DPI High-Resolution PDF Re-Rendering & Detection**:
   - Re-render existing PDFs into ultra-sharp 300 DPI high-resolution versions (`<Title> [300 DPI].pdf`).
+  - **Smart 300 DPI Detection & User Notification**: Automatically checks if a PDF is already in 300 DPI (via embedded scan resolution analysis or filename tags) and prompts the user before redundant re-rendering, with options to Force Overwrite, Skip, or Cancel.
   - One-click `✨ Convert to 300 DPI PDF` in GUI and `--high-res` / `--dpi 300` in CLI.
   - Memory-safe page streaming ensures seamless operation even for massive artbooks.
 

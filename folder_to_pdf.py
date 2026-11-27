@@ -362,6 +362,65 @@ def verify_pdf(pdf_path: Path, expected_pages: int | None = None) -> bool:
         return False
 
 
+def get_pdf_estimated_dpi(pdf_path: Path, sample_pages: int = 3) -> int | None:
+    """
+    Estimates the effective DPI / PPI resolution of embedded full-page scans in a PDF.
+    Returns estimated DPI (e.g. 100, 150, 200, 300) or None if indeterminate.
+    """
+    try:
+        import pypdfium2 as pdfium
+        doc = pdfium.PdfDocument(str(pdf_path))
+        num_pages = len(doc)
+        if num_pages == 0:
+            doc.close()
+            return None
+
+        dpis = []
+        check_count = min(sample_pages, num_pages)
+        for i in range(check_count):
+            page = doc[i]
+            pw, ph = page.get_size()
+            for obj in page.get_objects():
+                if getattr(obj, 'type', None) == 3:  # FPDF_PAGEOBJ_IMAGE
+                    try:
+                        bounds = obj.get_bounds()
+                        px = obj.get_px_size()
+                        w_pt = bounds[2] - bounds[0]
+                        h_pt = bounds[3] - bounds[1]
+                        # If image occupies significant portion of page (>= 60%)
+                        if w_pt > 0 and h_pt > 0 and px and (w_pt * h_pt) >= (0.6 * pw * ph):
+                            dpi_x = (px[0] / w_pt) * 72.0
+                            dpi_y = (px[1] / h_pt) * 72.0
+                            dpis.append(max(dpi_x, dpi_y))
+                    except Exception:
+                        pass
+        doc.close()
+        if dpis:
+            return round(sum(dpis) / len(dpis))
+    except Exception:
+        pass
+    return None
+
+
+def is_pdf_already_300_dpi(pdf_path: Path, threshold_dpi: int = 295) -> tuple[bool, str]:
+    """
+    Checks if a PDF is already 300 DPI or higher based on filename tag or embedded resolution.
+    Returns (is_already_300, reason_description).
+    """
+    pdf_path = Path(pdf_path)
+
+    # 1. Filename tag check
+    if re.search(r'\[300\s*dpi\]', pdf_path.stem, re.IGNORECASE):
+        return True, "Filename indicates [300 DPI]"
+
+    # 2. Inherent image resolution check
+    est_dpi = get_pdf_estimated_dpi(pdf_path)
+    if est_dpi and est_dpi >= threshold_dpi:
+        return True, f"Document images are already {est_dpi} DPI"
+
+    return False, f"{est_dpi} DPI" if est_dpi else "Standard resolution"
+
+
 def delete_source_folder(folder: Path) -> bool:
     """
     Safely removes a source image folder after verified PDF creation.
@@ -710,11 +769,21 @@ def convert_pdf_to_high_dpi(
     out_dir.mkdir(parents=True, exist_ok=True)
     out_pdf_path = out_dir / f"{pdf_path.stem} [{target_dpi} DPI].pdf"
 
-    if out_pdf_path.exists() and not overwrite:
-        print(f"[-] Skipped '{pdf_path.name}': High-DPI PDF already exists ('{out_pdf_path.name}'). Use --overwrite to replace.")
-        if page_callback:
-            page_callback(1, 1, f"Skipped: already exists ({out_pdf_path.name})")
-        return out_pdf_path
+    if not overwrite:
+        # Check if 300 DPI version already exists in output folder
+        if out_pdf_path.exists():
+            print(f"[-] Skipped '{pdf_path.name}': High-DPI PDF already exists ('{out_pdf_path.name}'). Use --overwrite to replace.")
+            if page_callback:
+                page_callback(1, 1, f"Notice: 300 DPI PDF already exists ({out_pdf_path.name})")
+            return None
+
+        # Check if source PDF is already 300+ DPI
+        already_300, reason = is_pdf_already_300_dpi(pdf_path, threshold_dpi=target_dpi - 5)
+        if already_300:
+            print(f"[-] Notice: '{pdf_path.name}' is already {target_dpi} DPI ({reason}). Skipped. Use --overwrite to re-render.")
+            if page_callback:
+                page_callback(1, 1, f"Notice: Already {target_dpi} DPI ({reason})")
+            return None
 
     doc = pdfium.PdfDocument(str(pdf_path))
     total_pages = len(doc)
@@ -1236,6 +1305,44 @@ def main():
             if args.high_res or (not args.translate and args.dpi != 200):
                 target_dpi = args.dpi if args.dpi != 200 else 300
                 print(f"\nProcessing {len(pdf_targets)} PDF file(s) for {target_dpi} DPI high-resolution re-rendering...")
+
+                # Proactive check for already-300 DPI files
+                if not args.overwrite:
+                    already_300 = []
+                    for p in pdf_targets:
+                        target_p = (output_dir if output_dir else p.parent) / f"{p.stem} [{target_dpi} DPI].pdf"
+                        if target_p.exists():
+                            already_300.append((p, f"[{target_dpi} DPI] output already exists"))
+                        else:
+                            is_300, reason = is_pdf_already_300_dpi(p, threshold_dpi=target_dpi - 5)
+                            if is_300:
+                                already_300.append((p, reason))
+
+                    if already_300:
+                        print(f"\n[!] Notice: {len(already_300)} of {len(pdf_targets)} PDF(s) are already {target_dpi} DPI:")
+                        for p, reason in already_300[:10]:
+                            print(f"    - {p.name} ({reason})")
+                        if len(already_300) > 10:
+                            print(f"    ... and {len(already_300) - 10} more.")
+
+                        try:
+                            choice = input(f"\nOptions: [S]kip already-{target_dpi} DPI / [O]verwrite all / [C]ancel: ").strip().lower()
+                        except KeyboardInterrupt:
+                            print("\nOperation cancelled.")
+                            return
+                        if choice in ('c', 'cancel'):
+                            print("Operation cancelled.")
+                            return
+                        elif choice in ('o', 'overwrite'):
+                            args.overwrite = True
+                        else:
+                            skip_set = {p for p, _ in already_300}
+                            pdf_targets = [p for p in pdf_targets if p not in skip_set]
+                            print(f"Skipping {len(already_300)} already-300 DPI PDF(s).")
+                            if not pdf_targets:
+                                print(f"[✓] All selected PDFs are already {target_dpi} DPI. Nothing to do!")
+                                return
+
                 for idx, pdf_p in enumerate(pdf_targets, 1):
                     print(f"\n--- PDF [{idx}/{len(pdf_targets)}]: {pdf_p.name} ---")
                     def on_pdf_hi_prog(cur, tot, msg):

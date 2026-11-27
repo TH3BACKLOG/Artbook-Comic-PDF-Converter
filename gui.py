@@ -590,15 +590,18 @@ class PDFConverterApp:
         self.discovered_pdfs = pdfs
 
         for p in pdfs:
-            # Check if translation already exists
+            # Check if translation or 300 DPI already exists
             t_pdf = p.parent / f"{p.stem} [English Translated].pdf"
             h_pdf = p.parent / f"{p.stem} [300 DPI].pdf"
-            if t_pdf.exists() and h_pdf.exists():
+            is_300, reason = folder_to_pdf.is_pdf_already_300_dpi(p)
+            has_300 = h_pdf.exists() or is_300
+
+            if t_pdf.exists() and has_300:
                 status = "Translated & 300 DPI ✓"
             elif t_pdf.exists():
                 status = "Already Translated"
-            elif h_pdf.exists():
-                status = "300 DPI ✓"
+            elif has_300:
+                status = "Already 300 DPI ✓"
             else:
                 status = "Ready"
             pages = translator.get_pdf_page_count(p)
@@ -981,32 +984,62 @@ class PDFConverterApp:
         custom_out = None if self.output_same_var.get() else Path(self.custom_output_entry.get().strip())
         target_dpi = 300
 
-        # Duplicate detection check
+        # Check for already-300 DPI or existing high-res PDFs
         if not overwrite:
-            existing_items = []
+            already_300_items = []
             for p in pdfs_to_process:
                 target_pdf = (custom_out if custom_out else p.parent) / f"{p.stem} [{target_dpi} DPI].pdf"
                 if target_pdf.exists():
-                    existing_items.append(p.name)
+                    already_300_items.append((p.name, f"[{target_dpi} DPI] file already exists"))
+                else:
+                    is_300, reason = folder_to_pdf.is_pdf_already_300_dpi(p, threshold_dpi=target_dpi - 5)
+                    if is_300:
+                        already_300_items.append((p.name, reason))
 
-            if existing_items:
-                preview = "\n".join([f"• {name}" for name in existing_items[:8]])
-                if len(existing_items) > 8:
-                    preview += f"\n... and {len(existing_items) - 8} more."
-                choice = messagebox.askyesnocancel(
-                    "Duplicate High-Res PDFs Detected",
-                    f"{len(existing_items)} of {len(pdfs_to_process)} selected PDF(s) already have {target_dpi} DPI versions:\n\n"
-                    f"{preview}\n\n"
-                    "Choose an action:\n"
-                    f"• Click 'Yes' to OVERWRITE all existing {target_dpi} DPI PDFs.\n"
-                    "• Click 'No' to SKIP existing ones and only process missing ones.\n"
-                    "• Click 'Cancel' to abort.",
-                    default="no"
-                )
-                if choice is None:
-                    return
-                elif choice is True:
-                    overwrite = True
+            if already_300_items:
+                if len(already_300_items) == 1 and len(pdfs_to_process) == 1:
+                    fname, reason = already_300_items[0]
+                    choice = messagebox.askyesnocancel(
+                        "Already 300 DPI",
+                        f"Notice: '{fname}' is already 300 DPI!\n({reason})\n\n"
+                        "Do you want to re-render it anyway?\n\n"
+                        "• Click 'Yes' to FORCE RE-RENDER.\n"
+                        "• Click 'No' or 'Cancel' to keep the existing PDF.",
+                        default="no"
+                    )
+                    if not choice:  # False or None
+                        self.log(f"300 DPI re-render skipped for '{fname}': already 300 DPI ({reason}).")
+                        return
+                    else:
+                        overwrite = True
+                        self.log(f"User chose to force re-render '{fname}' to 300 DPI.")
+                else:
+                    preview = "\n".join([f"• {name} ({reason})" for name, reason in already_300_items[:8]])
+                    if len(already_300_items) > 8:
+                        preview += f"\n... and {len(already_300_items) - 8} more."
+                    choice = messagebox.askyesnocancel(
+                        "Already 300 DPI Detected",
+                        f"{len(already_300_items)} of {len(pdfs_to_process)} selected PDF(s) are already 300 DPI:\n\n"
+                        f"{preview}\n\n"
+                        "Choose an action:\n"
+                        f"• Click 'Yes' to RE-RENDER ALL (force overwrite existing {target_dpi} DPI PDFs).\n"
+                        "• Click 'No' to SKIP already-300 DPI files and only re-render lower-resolution PDFs.\n"
+                        "• Click 'Cancel' to abort.",
+                        default="no"
+                    )
+                    if choice is None:
+                        self.log("300 DPI conversion aborted by user at already-300 DPI prompt.")
+                        return
+                    elif choice is True:
+                        overwrite = True
+                        self.log("User chose to overwrite all existing 300 DPI PDFs.")
+                    else:
+                        skip_names = {name for name, _ in already_300_items}
+                        pdfs_to_process = [p for p in pdfs_to_process if p.name not in skip_names]
+                        self.log(f"User skipped {len(already_300_items)} already-300 DPI PDF(s). {len(pdfs_to_process)} remaining to re-render.")
+                        if not pdfs_to_process:
+                            messagebox.showinfo("Already 300 DPI", "All selected PDF(s) are already 300 DPI. No re-rendering needed!")
+                            return
 
         self.cancel_event.clear()
         self.is_processing = True
@@ -1064,7 +1097,8 @@ class PDFConverterApp:
                 size_str = folder_to_pdf.format_size(out_pdf.stat().st_size)
                 self.log(f"    ✓ High-Res PDF created: '{out_pdf.name}' ({size_str})")
             else:
-                self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", "Skipped"))
+                self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", "Already 300 DPI ✓"))
+                self.log(f"    [-] Skipped '{pdf_name}' (already 300 DPI or high-res exists)")
 
             self.update_overall_progress(idx, total, f"{idx} / {total} PDFs completed")
 
