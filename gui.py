@@ -149,18 +149,18 @@ class PDFConverterApp:
         middle_paned.add(self.left_notebook, weight=3)
 
         # ----------------------------------------------------
-        # Tab A: Image Book Folders
+        # Tab A: Image Folders & Comic Archives (CBR/CBZ)
         # ----------------------------------------------------
         folder_tab = ttk.Frame(self.left_notebook, padding="6")
-        self.left_notebook.add(folder_tab, text="  📁 Image Book Folders  ")
+        self.left_notebook.add(folder_tab, text="  📁 Folders & Comic Archives (CBR/CBZ)  ")
 
         columns_f = ("name", "images", "status")
         self.folder_tree = ttk.Treeview(folder_tab, columns=columns_f, show="headings", selectmode="extended")
-        self.folder_tree.heading("name", text="Folder / Book Title")
-        self.folder_tree.heading("images", text="Images")
+        self.folder_tree.heading("name", text="Folder / Comic Archive Title")
+        self.folder_tree.heading("images", text="Content")
         self.folder_tree.heading("status", text="Status")
         self.folder_tree.column("name", width=330)
-        self.folder_tree.column("images", width=70, anchor=tk.CENTER)
+        self.folder_tree.column("images", width=90, anchor=tk.CENTER)
         self.folder_tree.column("status", width=120, anchor=tk.CENTER)
 
         tree_scroll_f = ttk.Scrollbar(folder_tab, orient=tk.VERTICAL, command=self.folder_tree.yview)
@@ -366,11 +366,18 @@ class PDFConverterApp:
 
         self.start_btn = ttk.Button(
             action_bar,
-            text="🚀 Convert Selected Folders to PDF",
+            text="🚀 Convert Selected Folders & CBRs to PDF",
             style="Primary.TButton",
             command=self.start_processing
         )
         self.start_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.rerender_300_btn = ttk.Button(
+            action_bar,
+            text="✨ Convert to 300 DPI PDF",
+            style="Action.TButton",
+            command=self.start_pdf_high_dpi_rerender
+        )
 
         self.cancel_btn = ttk.Button(
             action_bar,
@@ -420,10 +427,18 @@ class PDFConverterApp:
     def _on_notebook_tab_changed(self, event):
         tab_idx = self.left_notebook.index(self.left_notebook.select())
         if tab_idx == 0:
-            self.start_btn.configure(text="🚀 Convert Selected Folders to PDF")
+            self.start_btn.configure(text="🚀 Convert Selected Folders & CBRs to PDF")
+            try:
+                self.rerender_300_btn.pack_forget()
+            except Exception:
+                pass
             self._toggle_translation_controls()
         else:
             self.start_btn.configure(text="🌐 Translate Selected PDF Files")
+            try:
+                self.rerender_300_btn.pack(side=tk.LEFT, padx=(0, 6), before=self.cancel_btn)
+            except Exception:
+                pass
             # When on PDF tab, enable translation controls
             self.r_replace.configure(state=tk.NORMAL)
             self.r_guide.configure(state=tk.NORMAL)
@@ -551,17 +566,24 @@ class PDFConverterApp:
         self.pdf_tree.delete(*self.pdf_tree.get_children())
         self.log(f"Scanning '{root_path.name}' for image book folders & PDF files...")
 
-        # 1. Scan image folders
+        # 1. Scan image folders & comic archives (CBR/CBZ)
         folders = folder_to_pdf.find_image_folders(root_path, recursive=True)
-        self.discovered_folders = folders
+        archives = folder_to_pdf.find_comic_archives(root_path, recursive=True)
+        self.discovered_folders = folders + archives
 
         for f in folders:
             images = folder_to_pdf.get_image_files_in_folder(f)
             pdf_path = f.parent / f"{f.name}.pdf"
             status = "Already Converted" if pdf_path.exists() else "Ready"
-            self.folder_tree.insert("", tk.END, iid=str(f), values=(f.name, len(images), status))
+            self.folder_tree.insert("", tk.END, iid=str(f), values=(f.name, f"{len(images)} imgs", status))
 
-        self.folder_count_lbl.config(text=f"{len(folders)} folder(s) found")
+        for a in archives:
+            pdf_path = a.parent / f"{a.stem}.pdf"
+            status = "Already Converted" if pdf_path.exists() else "Ready"
+            arch_type = f"{a.suffix.upper()[1:]} Comic"
+            self.folder_tree.insert("", tk.END, iid=str(a), values=(a.name, arch_type, status))
+
+        self.folder_count_lbl.config(text=f"{len(folders)} folder(s), {len(archives)} comic archive(s) found")
 
         # 2. Scan existing PDF files
         pdfs = folder_to_pdf.find_pdf_files(root_path, recursive=True)
@@ -570,12 +592,20 @@ class PDFConverterApp:
         for p in pdfs:
             # Check if translation already exists
             t_pdf = p.parent / f"{p.stem} [English Translated].pdf"
-            status = "Already Translated" if t_pdf.exists() else "Ready"
+            h_pdf = p.parent / f"{p.stem} [300 DPI].pdf"
+            if t_pdf.exists() and h_pdf.exists():
+                status = "Translated & 300 DPI ✓"
+            elif t_pdf.exists():
+                status = "Already Translated"
+            elif h_pdf.exists():
+                status = "300 DPI ✓"
+            else:
+                status = "Ready"
             pages = translator.get_pdf_page_count(p)
             self.pdf_tree.insert("", tk.END, iid=str(p), values=(p.name, pages, status))
 
         self.pdf_count_lbl.config(text=f"{len(pdfs)} PDF(s) found")
-        self.log(f"Scan complete: Found {len(folders)} image folder(s) and {len(pdfs)} PDF file(s).")
+        self.log(f"Scan complete: Found {len(folders)} folder(s), {len(archives)} comic archive(s), and {len(pdfs)} PDF file(s).")
 
         # Select all in active tab
         tab_idx = self.left_notebook.index(self.left_notebook.select())
@@ -597,10 +627,10 @@ class PDFConverterApp:
     def _start_folder_conversion(self):
         selected_ids = self.folder_tree.selection()
         if not selected_ids:
-            messagebox.showwarning("No Folders Selected", "Please select one or more book folders from the list to convert.")
+            messagebox.showwarning("No Items Selected", "Please select one or more book folders or comic archives (CBR/CBZ) from the list to convert.")
             return
 
-        folders_to_convert = [Path(iid) for iid in selected_ids]
+        items_to_convert = [Path(iid) for iid in selected_ids]
 
         # Read settings
         quality = self.quality_var.get()
@@ -615,10 +645,11 @@ class PDFConverterApp:
         # Duplicate detection check if overwrite is disabled
         if not overwrite:
             existing_items = []
-            for f in folders_to_convert:
-                target_pdf = (custom_out if custom_out else f.parent) / f"{f.name}.pdf"
+            for item in items_to_convert:
+                stem_name = item.stem if item.is_file() else item.name
+                target_pdf = (custom_out if custom_out else item.parent) / f"{stem_name}.pdf"
                 if target_pdf.exists():
-                    existing_items.append(f.name)
+                    existing_items.append(item.name)
 
             if existing_items:
                 preview = "\n".join([f"• {name}" for name in existing_items[:8]])
@@ -626,7 +657,7 @@ class PDFConverterApp:
                     preview += f"\n... and {len(existing_items) - 8} more."
                 choice = messagebox.askyesnocancel(
                     "Duplicate Converted Books Detected",
-                    f"{len(existing_items)} of {len(folders_to_convert)} selected book(s) already have PDFs in the destination:\n\n"
+                    f"{len(existing_items)} of {len(items_to_convert)} selected item(s) already have PDFs in the destination:\n\n"
                     f"{preview}\n\n"
                     "Choose an action:\n"
                     "• Click 'Yes' to OVERWRITE all existing PDFs.\n"
@@ -647,9 +678,9 @@ class PDFConverterApp:
         delete_source = self.delete_source_var.get()
         if delete_source:
             del_confirm = messagebox.askyesno(
-                "Final Confirmation: Delete Source Folders",
-                f"You have enabled source folder deletion for this batch of {len(folders_to_convert)} book(s).\n\n"
-                "All successfully converted and verified image folders will be PERMANENTLY deleted from disk.\n\n"
+                "Final Confirmation: Delete Source Folders / Archives",
+                f"You have enabled source deletion for this batch of {len(items_to_convert)} item(s).\n\n"
+                "All successfully converted and verified image folders / comic archives will be PERMANENTLY deleted from disk.\n\n"
                 "Proceed with conversion and deletion?",
                 default="no"
             )
@@ -659,68 +690,82 @@ class PDFConverterApp:
 
         self.cancel_event.clear()
         self.is_processing = True
-        self.start_btn.configure(state=tk.DISABLED, text="⏳ Processing Folders...")
+        self.start_btn.configure(state=tk.DISABLED, text="⏳ Processing Items...")
         self.cancel_btn.configure(state=tk.NORMAL, text="⏹ Stop / Cancel")
 
         self.update_current_progress(0, 1, "Initializing...")
-        self.update_overall_progress(0, len(folders_to_convert), f"0 / {len(folders_to_convert)} folders completed")
+        self.update_overall_progress(0, len(items_to_convert), f"0 / {len(items_to_convert)} items completed")
 
         thread = threading.Thread(
             target=self._folder_worker_process,
-            args=(folders_to_convert, custom_out, overwrite, quality, enable_trans, trans_mode, src_code, dest_code, engine, delete_source),
+            args=(items_to_convert, custom_out, overwrite, quality, enable_trans, trans_mode, src_code, dest_code, engine, delete_source),
             daemon=True
         )
         thread.start()
 
-    def _folder_worker_process(self, folders, custom_out, overwrite, quality, enable_trans, trans_mode, src_code, dest_code, engine, delete_source):
-        total = len(folders)
+    def _folder_worker_process(self, items, custom_out, overwrite, quality, enable_trans, trans_mode, src_code, dest_code, engine, delete_source):
+        total = len(items)
         success_count = 0
         cancelled = False
-        self.log(f"Starting conversion for {total} selected book folder(s)...")
+        self.log(f"Starting conversion for {total} selected book item(s)...")
 
-        for idx, folder in enumerate(folders, 1):
+        for idx, item in enumerate(items, 1):
             if self.cancel_event.is_set():
                 cancelled = True
-                self.log(f"Batch cancelled by user. Stopped at folder {idx}/{total}.")
+                self.log(f"Batch cancelled by user. Stopped at item {idx}/{total}.")
                 break
 
-            folder_name = folder.name
-            self.log(f"[{idx}/{total}] Processing '{folder_name}'...")
-            self.update_overall_progress(idx - 1, total, f"Folder {idx} of {total}: '{folder_name}'")
+            item_name = item.name
+            is_archive = item.is_file() and item.suffix.lower() in folder_to_pdf.ARCHIVE_EXTENSIONS
+            label_type = "Comic Archive" if is_archive else "Folder"
+            self.log(f"[{idx}/{total}] Processing {label_type}: '{item_name}'...")
+            self.update_overall_progress(idx - 1, total, f"Item {idx} of {total}: '{item_name}'")
 
             def on_page_progress(cur, tot, msg):
-                disp_msg = f"'{folder_name}' - {msg}"
+                disp_msg = f"'{item_name}' - {msg}"
                 self.update_current_progress(cur, tot, disp_msg)
 
-            # 1. Convert to PDF
-            pdf_path = folder_to_pdf.convert_folder_to_pdf(
-                folder,
-                output_dir=custom_out,
-                overwrite=overwrite,
-                quality=quality,
-                page_callback=on_page_progress,
-                cancel_event=self.cancel_event,
-                delete_source=delete_source
-            )
+            # 1. Convert to PDF (either archive or folder)
+            if is_archive:
+                pdf_path = folder_to_pdf.convert_cbr_to_pdf(
+                    item,
+                    output_dir=custom_out,
+                    overwrite=overwrite,
+                    quality=quality,
+                    page_callback=on_page_progress,
+                    cancel_event=self.cancel_event,
+                    delete_source=delete_source
+                )
+            else:
+                pdf_path = folder_to_pdf.convert_folder_to_pdf(
+                    item,
+                    output_dir=custom_out,
+                    overwrite=overwrite,
+                    quality=quality,
+                    page_callback=on_page_progress,
+                    cancel_event=self.cancel_event,
+                    delete_source=delete_source
+                )
 
             if self.cancel_event.is_set():
                 cancelled = True
-                self.log(f"Conversion of '{folder_name}' aborted by user.")
+                self.log(f"Conversion of '{item_name}' aborted by user.")
                 break
 
             if pdf_path:
                 success_count += 1
-                status_text = "Converted (Source Deleted) ✓" if (delete_source and not folder.exists()) else "Converted ✓"
-                self.root.after(0, lambda f=folder, st=status_text: self.folder_tree.set(str(f), "status", st))
+                status_text = "Converted (Source Deleted) ✓" if (delete_source and not item.exists()) else "Converted ✓"
+                self.root.after(0, lambda it=item, st=status_text: self.folder_tree.set(str(it), "status", st))
 
-                # 2. Optional Translation step
-                if enable_trans:
+                # 2. Optional Translation step (for image folders)
+                if enable_trans and not is_archive:
+                    folder_name = item.name
                     self.log(f"    🌐 Running translation for '{folder_name}' ({src_code} -> {dest_code}, mode: {trans_mode})...")
 
                     if trans_mode in ("replace", "both"):
                         self.log(f"       Inpainting & typesetting translated pages for '{folder_name}'...")
                         t_pdf, page_data = folder_to_pdf.create_translated_pdf(
-                            folder,
+                            item,
                             output_dir=custom_out,
                             overwrite=overwrite,
                             quality=quality,
@@ -738,12 +783,12 @@ class PDFConverterApp:
                             self.log(f"    ✓ Translated PDF created: {t_pdf.name}")
 
                         if trans_mode == "both" and page_data:
-                            guide_dir = custom_out if custom_out else folder.parent
+                            guide_dir = custom_out if custom_out else item.parent
                             md_path, txt_path = translator.save_translation_guide(folder_name, page_data, guide_dir)
                             self.log(f"    ✓ Translation companion guide saved: {md_path.name}")
 
                     elif trans_mode == "guide":
-                        image_files = folder_to_pdf.get_image_files_in_folder(folder)
+                        image_files = folder_to_pdf.get_image_files_in_folder(item)
                         total_pages = len(image_files)
                         page_translations = []
 
@@ -768,14 +813,14 @@ class PDFConverterApp:
                             cancelled = True
                             break
 
-                        guide_dir = custom_out if custom_out else folder.parent
+                        guide_dir = custom_out if custom_out else item.parent
                         md_path, txt_path = translator.save_translation_guide(folder_name, page_translations, guide_dir)
                         self.log(f"    ✓ Translation companion guide saved: {md_path.name}")
 
             else:
-                self.root.after(0, lambda f=folder: self.folder_tree.set(str(f), "status", "Skipped / Error"))
+                self.root.after(0, lambda it=item: self.folder_tree.set(str(it), "status", "Skipped / Error"))
 
-            self.update_overall_progress(idx, total, f"{idx} / {total} folders completed")
+            self.update_overall_progress(idx, total, f"{idx} / {total} items completed")
 
         if cancelled or self.cancel_event.is_set():
             self.update_current_progress(0, 1, "Cancelled.")
@@ -785,7 +830,7 @@ class PDFConverterApp:
         else:
             self.update_current_progress(100, 100, "All operations finished.")
             self.update_overall_progress(total, total, f"Finished! {success_count}/{total} books created.")
-            self.log(f"Done! Successfully processed {success_count}/{total} book folder(s).")
+            self.log(f"Done! Successfully processed {success_count}/{total} book item(s).")
             self.root.after(0, lambda: self._on_processing_complete(cancelled=False))
 
     def _start_pdf_translation(self):
@@ -920,13 +965,128 @@ class PDFConverterApp:
             self.log(f"Done! Successfully processed {success_count}/{total} PDF file(s).")
             self.root.after(0, lambda: self._on_processing_complete(cancelled=False))
 
+    def start_pdf_high_dpi_rerender(self):
+        """Converts selected existing PDFs into crisp 300 DPI high-resolution PDFs."""
+        if self.is_processing:
+            return
+
+        selected_ids = self.pdf_tree.selection()
+        if not selected_ids:
+            messagebox.showwarning("No PDFs Selected", "Please select one or more PDF files from the list to re-render to 300 DPI.")
+            return
+
+        pdfs_to_process = [Path(iid) for iid in selected_ids]
+        quality = self.quality_var.get()
+        overwrite = self.overwrite_var.get()
+        custom_out = None if self.output_same_var.get() else Path(self.custom_output_entry.get().strip())
+        target_dpi = 300
+
+        # Duplicate detection check
+        if not overwrite:
+            existing_items = []
+            for p in pdfs_to_process:
+                target_pdf = (custom_out if custom_out else p.parent) / f"{p.stem} [{target_dpi} DPI].pdf"
+                if target_pdf.exists():
+                    existing_items.append(p.name)
+
+            if existing_items:
+                preview = "\n".join([f"• {name}" for name in existing_items[:8]])
+                if len(existing_items) > 8:
+                    preview += f"\n... and {len(existing_items) - 8} more."
+                choice = messagebox.askyesnocancel(
+                    "Duplicate High-Res PDFs Detected",
+                    f"{len(existing_items)} of {len(pdfs_to_process)} selected PDF(s) already have {target_dpi} DPI versions:\n\n"
+                    f"{preview}\n\n"
+                    "Choose an action:\n"
+                    f"• Click 'Yes' to OVERWRITE all existing {target_dpi} DPI PDFs.\n"
+                    "• Click 'No' to SKIP existing ones and only process missing ones.\n"
+                    "• Click 'Cancel' to abort.",
+                    default="no"
+                )
+                if choice is None:
+                    return
+                elif choice is True:
+                    overwrite = True
+
+        self.cancel_event.clear()
+        self.is_processing = True
+        self.start_btn.configure(state=tk.DISABLED)
+        self.rerender_300_btn.configure(state=tk.DISABLED, text="⏳ Re-rendering...")
+        self.cancel_btn.configure(state=tk.NORMAL, text="⏹ Stop / Cancel")
+
+        self.update_current_progress(0, 1, f"Initializing {target_dpi} DPI conversion...")
+        self.update_overall_progress(0, len(pdfs_to_process), f"0 / {len(pdfs_to_process)} PDFs completed")
+
+        thread = threading.Thread(
+            target=self._pdf_high_dpi_worker_process,
+            args=(pdfs_to_process, custom_out, overwrite, quality, target_dpi),
+            daemon=True
+        )
+        thread.start()
+
+    def _pdf_high_dpi_worker_process(self, pdfs, custom_out, overwrite, quality, target_dpi):
+        total = len(pdfs)
+        success_count = 0
+        cancelled = False
+        self.log(f"Starting high-resolution {target_dpi} DPI conversion for {total} PDF(s)...")
+
+        for idx, pdf_p in enumerate(pdfs, 1):
+            if self.cancel_event.is_set():
+                cancelled = True
+                self.log(f"Re-rendering cancelled by user. Stopped at PDF {idx}/{total}.")
+                break
+
+            pdf_name = pdf_p.name
+            self.log(f"[{idx}/{total}] Re-rendering '{pdf_name}' at {target_dpi} DPI...")
+            self.update_overall_progress(idx - 1, total, f"PDF {idx} of {total}: '{pdf_name}'")
+
+            def on_page_progress(cur, tot, msg):
+                disp_msg = f"'{pdf_name}' - {msg}"
+                self.update_current_progress(cur, tot, disp_msg)
+
+            out_pdf = folder_to_pdf.convert_pdf_to_high_dpi(
+                pdf_p,
+                output_dir=custom_out,
+                target_dpi=target_dpi,
+                quality=quality,
+                overwrite=overwrite,
+                page_callback=on_page_progress,
+                cancel_event=self.cancel_event
+            )
+
+            if self.cancel_event.is_set():
+                cancelled = True
+                break
+
+            if out_pdf:
+                success_count += 1
+                self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", f"{target_dpi} DPI ✓"))
+                size_str = folder_to_pdf.format_size(out_pdf.stat().st_size)
+                self.log(f"    ✓ High-Res PDF created: '{out_pdf.name}' ({size_str})")
+            else:
+                self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", "Skipped"))
+
+            self.update_overall_progress(idx, total, f"{idx} / {total} PDFs completed")
+
+        if cancelled or self.cancel_event.is_set():
+            self.update_current_progress(0, 1, "Cancelled.")
+            self.update_overall_progress(0, total, "Operation cancelled by user.")
+            self.log(f"300 DPI conversion cancelled by user. Completed {success_count}/{total} file(s).")
+            self.root.after(0, lambda: self._on_processing_complete(cancelled=True))
+        else:
+            self.update_current_progress(100, 100, "All 300 DPI conversions finished.")
+            self.update_overall_progress(total, total, f"Finished! {success_count}/{total} 300 DPI PDFs created.")
+            self.log(f"Done! Successfully created {success_count}/{total} high-res 300 DPI PDF(s).")
+            self.root.after(0, lambda: self._on_processing_complete(cancelled=False))
+
     def _on_processing_complete(self, cancelled=False):
         self.is_processing = False
         self.cancel_event.clear()
         self.cancel_btn.configure(state=tk.DISABLED, text="⏹ Stop / Cancel")
+        self.rerender_300_btn.configure(state=tk.NORMAL, text="✨ Convert to 300 DPI PDF")
         tab_idx = self.left_notebook.index(self.left_notebook.select())
         if tab_idx == 0:
-            self.start_btn.configure(state=tk.NORMAL, text="🚀 Convert Selected Folders to PDF")
+            self.start_btn.configure(state=tk.NORMAL, text="🚀 Convert Selected Folders & CBRs to PDF")
         else:
             self.start_btn.configure(state=tk.NORMAL, text="🌐 Translate Selected PDF Files")
         if cancelled:

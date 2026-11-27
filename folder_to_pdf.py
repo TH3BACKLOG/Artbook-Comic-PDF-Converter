@@ -20,6 +20,11 @@ IMAGE_EXTENSIONS = {
     '.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tif', '.tiff', '.jp2'
 }
 
+# Supported comic archive extensions
+ARCHIVE_EXTENSIONS = {
+    '.cbr', '.cbz', '.rar', '.zip', '.7z', '.cb7', '.tar', '.cbt'
+}
+
 # Optional lossless embedding via img2pdf if installed
 try:
     import img2pdf
@@ -57,14 +62,21 @@ def natural_sort_key(s: str):
 
 
 def is_valid_image_file(path: Path) -> bool:
-    """Check if the file is a supported image and not system/hidden junk."""
+    """Check if the file is a supported image and not system/hidden junk or empty 0-byte file."""
     name = path.name
     # Filter out macOS resource forks, hidden files, and Thumbs.db
     if name.startswith('.') or name.startswith('._') or name.lower() == 'thumbs.db':
         return False
     if '__MACOSX' in path.parts:
         return False
-    return path.suffix.lower() in IMAGE_EXTENSIONS
+    if path.suffix.lower() not in IMAGE_EXTENSIONS:
+        return False
+    try:
+        if path.stat().st_size == 0:
+            return False
+    except Exception:
+        return False
+    return True
 
 
 def get_image_files_in_folder(folder: Path) -> list[Path]:
@@ -147,6 +159,135 @@ def find_pdf_files(root: Path, recursive: bool = True) -> list[Path]:
     return pdfs
 
 
+def find_comic_archives(root: Path, recursive: bool = True) -> list[Path]:
+    """
+    Finds CBR, CBZ, and other supported comic archives in directory.
+    """
+    archives = []
+    if not root.is_dir():
+        if root.is_file() and root.suffix.lower() in ARCHIVE_EXTENSIONS:
+            return [root]
+        return []
+
+    try:
+        if recursive:
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames if not d.startswith('.') and d != '__MACOSX']
+                for fn in filenames:
+                    ext = Path(fn).suffix.lower()
+                    if ext in ('.cbr', '.cbz', '.cb7', '.cbt'):
+                        archives.append(Path(dirpath) / fn)
+        else:
+            for entry in root.iterdir():
+                if entry.is_file() and entry.suffix.lower() in ('.cbr', '.cbz', '.cb7', '.cbt'):
+                    archives.append(entry)
+    except Exception:
+        pass
+
+    archives.sort(key=lambda p: natural_sort_key(p.name))
+    return archives
+
+
+def find_7z_binary() -> str | None:
+    """Locates 7-Zip binary on Windows."""
+    candidates = [
+        shutil.which("7z"),
+        r"C:\Program Files\7-Zip\7z.exe",
+        r"C:\Program Files (x86)\7-Zip\7z.exe",
+    ]
+    for c in candidates:
+        if c and Path(c).is_file():
+            return str(c)
+    return None
+
+
+def find_unrar_binary() -> str | None:
+    """Locates WinRAR unrar binary on Windows."""
+    candidates = [
+        shutil.which("unrar"),
+        r"C:\Program Files\WinRAR\unrar.EXE",
+        r"C:\Program Files (x86)\WinRAR\unrar.exe",
+    ]
+    for c in candidates:
+        if c and Path(c).is_file():
+            return str(c)
+    return None
+
+
+def extract_archive_images(archive_path: Path, dest_dir: Path) -> list[Path]:
+    """
+    Extracts all supported images from a CBR, CBZ, RAR, ZIP, or 7Z archive into dest_dir.
+    Returns naturally sorted list of extracted image Paths.
+    """
+    import zipfile
+    import tarfile
+    import subprocess
+
+    archive_path = Path(archive_path).resolve()
+    dest_dir = Path(dest_dir).resolve()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Try zipfile (for CBZ / ZIP)
+    if zipfile.is_zipfile(archive_path):
+        try:
+            with zipfile.ZipFile(archive_path, 'r') as zf:
+                for member in zf.namelist():
+                    ext = Path(member).suffix.lower()
+                    if ext in IMAGE_EXTENSIONS and not member.startswith(('__MACOSX', '.')):
+                        zf.extract(member, dest_dir)
+            extracted = [p for p in dest_dir.rglob('*') if p.is_file() and is_valid_image_file(p)]
+            if extracted:
+                extracted.sort(key=lambda p: natural_sort_key(p.name))
+                return extracted
+        except Exception:
+            pass
+
+    # 2. Try tarfile (for CBT / TAR)
+    if tarfile.is_tarfile(archive_path):
+        try:
+            with tarfile.open(archive_path, 'r:*') as tf:
+                for member in tf.getmembers():
+                    ext = Path(member.name).suffix.lower()
+                    if ext in IMAGE_EXTENSIONS and not member.name.startswith(('__MACOSX', '.')):
+                        tf.extract(member, dest_dir)
+            extracted = [p for p in dest_dir.rglob('*') if p.is_file() and is_valid_image_file(p)]
+            if extracted:
+                extracted.sort(key=lambda p: natural_sort_key(p.name))
+                return extracted
+        except Exception:
+            pass
+
+    # 3. Try 7-Zip (handles CBR/RAR, 7Z, CBZ, etc.)
+    seven_z = find_7z_binary()
+    if seven_z:
+        try:
+            cmd = [seven_z, "e", "-y", f"-o{dest_dir}", str(archive_path)]
+            subprocess.run(cmd, capture_output=True, check=False)
+            extracted = [p for p in dest_dir.iterdir() if p.is_file() and is_valid_image_file(p)]
+            if extracted:
+                extracted.sort(key=lambda p: natural_sort_key(p.name))
+                return extracted
+        except Exception:
+            pass
+
+    # 4. Fallback to WinRAR unrar if available
+    unrar = find_unrar_binary()
+    if unrar:
+        try:
+            cmd = [unrar, "e", "-y", str(archive_path), str(dest_dir) + "\\"]
+            subprocess.run(cmd, capture_output=True, check=False)
+            extracted = [p for p in dest_dir.iterdir() if p.is_file() and is_valid_image_file(p)]
+            if extracted:
+                extracted.sort(key=lambda p: natural_sort_key(p.name))
+                return extracted
+        except Exception:
+            pass
+
+    extracted = [p for p in dest_dir.rglob('*') if p.is_file() and is_valid_image_file(p)]
+    extracted.sort(key=lambda p: natural_sort_key(p.name))
+    return extracted
+
+
 def format_size(num_bytes: int) -> str:
     """Format bytes into human-readable string."""
     for unit in ['B', 'KB', 'MB', 'GB']:
@@ -156,30 +297,36 @@ def format_size(num_bytes: int) -> str:
     return f"{num_bytes:.2f} TB"
 
 
-def prepare_pillow_image(image_path: Path) -> Image.Image:
+def prepare_pillow_image(image_path: Path) -> Image.Image | None:
     """
     Opens an image, corrects EXIF orientation, and ensures compatibility with PDF.
     Transparent images (RGBA / P) are composited onto a pure white background.
+    Returns None if the image file is corrupt or unreadable.
     """
-    img = Image.open(image_path)
-    
-    # Auto-orient based on EXIF tag (e.g. scanned books or phone photos)
     try:
-        img = ImageOps.exif_transpose(img)
-    except Exception:
-        pass
+        img = Image.open(image_path)
+        img.load()
+        
+        # Auto-orient based on EXIF tag (e.g. scanned books or phone photos)
+        try:
+            img = ImageOps.exif_transpose(img)
+        except Exception:
+            pass
 
-    # Handle color channels
-    if img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info):
-        rgba = img.convert('RGBA')
-        # Create pure white background
-        bg = Image.new('RGB', rgba.size, (255, 255, 255))
-        bg.paste(rgba, mask=rgba.split()[3])
-        return bg
-    elif img.mode != 'RGB':
-        return img.convert('RGB')
-    
-    return img
+        # Handle color channels
+        if img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info):
+            rgba = img.convert('RGBA')
+            # Create pure white background
+            bg = Image.new('RGB', rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[3])
+            return bg
+        elif img.mode != 'RGB':
+            return img.convert('RGB')
+        
+        return img
+    except Exception as e:
+        print(f"  [!] Skipping unreadable/corrupt image '{image_path.name}': {e}")
+        return None
 
 
 def verify_pdf(pdf_path: Path, expected_pages: int | None = None) -> bool:
@@ -314,20 +461,10 @@ def convert_folder_to_pdf(
         if cancel_event and cancel_event.is_set():
             return None
 
-        # Load first image
-        if page_callback:
-            page_callback(1, total_images, f"Page 1/{total_images}: {image_paths[0].name}")
-        else:
-            print_cli_progress_bar(1, total_images, prefix="Converting: ", suffix=image_paths[0].name[:20])
-
-        first_img = prepare_pillow_image(image_paths[0])
-        
-        # Load subsequent images, checking cancel_event on each page
-        remaining_imgs = []
-        for idx, p in enumerate(image_paths[1:], 2):
+        valid_imgs = []
+        for idx, p in enumerate(image_paths, 1):
             if cancel_event and cancel_event.is_set():
-                first_img.close()
-                for im in remaining_imgs:
+                for im in valid_imgs:
                     im.close()
                 if pdf_path.exists():
                     try:
@@ -343,11 +480,17 @@ def convert_folder_to_pdf(
                 page_callback(idx, total_images, f"Page {idx}/{total_images}: {p.name}")
             else:
                 print_cli_progress_bar(idx, total_images, prefix="Converting: ", suffix=p.name[:20])
-            remaining_imgs.append(prepare_pillow_image(p))
+            
+            im = prepare_pillow_image(p)
+            if im is not None:
+                valid_imgs.append(im)
+
+        if not valid_imgs:
+            print(f"[-] No valid readable images found in '{folder.name}'.")
+            return None
 
         if cancel_event and cancel_event.is_set():
-            first_img.close()
-            for im in remaining_imgs:
+            for im in valid_imgs:
                 im.close()
             if pdf_path.exists():
                 try:
@@ -358,6 +501,9 @@ def convert_folder_to_pdf(
 
         if page_callback:
             page_callback(total_images, total_images, "Writing and compiling PDF...")
+
+        first_img = valid_imgs[0]
+        remaining_imgs = valid_imgs[1:] if len(valid_imgs) > 1 else []
 
         # Save as PDF with maximum quality (subsampling=0 preserves crisp text/lines)
         first_img.save(
@@ -371,8 +517,7 @@ def convert_folder_to_pdf(
         )
 
         # Close all opened images to free RAM immediately
-        first_img.close()
-        for im in remaining_imgs:
+        for im in valid_imgs:
             im.close()
 
         elapsed = time.time() - start_time
@@ -387,7 +532,7 @@ def convert_folder_to_pdf(
 
         # Post-conversion verification & optional folder deletion
         if delete_source:
-            if verify_pdf(pdf_path, expected_pages=total_images):
+            if verify_pdf(pdf_path, expected_pages=len(valid_imgs)):
                 delete_source_folder(folder)
             else:
                 print(f"  [!] Verification failed for '{pdf_path.name}'. Preserving source folder '{folder.name}'.")
@@ -402,6 +547,267 @@ def convert_folder_to_pdf(
             except Exception:
                 pass
         return None
+
+
+def convert_cbr_to_pdf(
+    archive_path: Path,
+    output_dir: Path | None = None,
+    overwrite: bool = False,
+    quality: int = 100,
+    page_callback=None,
+    cancel_event: threading.Event | None = None,
+    delete_source: bool = False
+) -> Path | None:
+    """
+    Converts a CBR, CBZ, or comic archive into a high-quality PDF.
+    Extracts images to a temporary directory, sorts them naturally,
+    and compiles into `<Archive_Stem>.pdf`.
+    """
+    import tempfile
+
+    if cancel_event and cancel_event.is_set():
+        return None
+
+    archive_path = Path(archive_path).resolve()
+    if not archive_path.is_file():
+        print(f"[-] Skipped '{archive_path.name}': File not found.")
+        return None
+
+    target_dir = output_dir.resolve() if output_dir else archive_path.parent
+    target_dir.mkdir(parents=True, exist_ok=True)
+    pdf_path = target_dir / f"{archive_path.stem}.pdf"
+
+    if pdf_path.exists() and not overwrite:
+        print(f"[-] Skipped '{archive_path.name}': PDF already exists ('{pdf_path.name}'). Use --overwrite to replace.")
+        return pdf_path
+
+    print(f"\n[+] Extracting archive '{archive_path.name}'...")
+    if page_callback:
+        page_callback(0, 1, f"Extracting '{archive_path.name}'...")
+
+    with tempfile.TemporaryDirectory(prefix="cbr_extract_") as temp_dir_str:
+        temp_dir = Path(temp_dir_str)
+        image_paths = extract_archive_images(archive_path, temp_dir)
+        total_images = len(image_paths)
+
+        if total_images == 0:
+            print(f"  [!] No valid images found in archive: {archive_path.name}")
+            return None
+
+        print(f"    Extracted {total_images} images. Compiling PDF...")
+
+        if cancel_event and cancel_event.is_set():
+            return None
+
+        start_time = time.time()
+        valid_imgs = []
+
+        for idx, p in enumerate(image_paths, 1):
+            if cancel_event and cancel_event.is_set():
+                for im in valid_imgs:
+                    im.close()
+                if pdf_path.exists():
+                    try:
+                        pdf_path.unlink()
+                    except Exception:
+                        pass
+                if page_callback:
+                    page_callback(idx, total_images, "Cancelled by user.")
+                return None
+
+            if page_callback:
+                page_callback(idx, total_images, f"Page {idx}/{total_images}: {p.name}")
+            else:
+                print_cli_progress_bar(idx, total_images, prefix="Converting CBR: ", suffix=p.name[:20])
+            
+            im = prepare_pillow_image(p)
+            if im is not None:
+                valid_imgs.append(im)
+
+        if not valid_imgs:
+            print(f"[-] No valid readable images could be loaded from '{archive_path.name}'.")
+            return None
+
+        if cancel_event and cancel_event.is_set():
+            for im in valid_imgs:
+                im.close()
+            return None
+
+        if page_callback:
+            page_callback(total_images, total_images, "Writing and compiling PDF...")
+
+        first_img = valid_imgs[0]
+        remaining_imgs = valid_imgs[1:] if len(valid_imgs) > 1 else []
+
+        first_img.save(
+            pdf_path,
+            "PDF",
+            resolution=100.0,
+            save_all=True,
+            append_images=remaining_imgs,
+            quality=quality,
+            subsampling=0
+        )
+
+        for im in valid_imgs:
+            im.close()
+
+        elapsed = time.time() - start_time
+        size_str = format_size(pdf_path.stat().st_size)
+
+        if page_callback:
+            page_callback(total_images, total_images, f"Saved ({size_str})")
+        else:
+            print_cli_progress_bar(total_images, total_images, prefix="Completed:  ", suffix=f"Done in {elapsed:.1f}s")
+
+        print(f"    ✓ High-Quality PDF created from CBR in {elapsed:.1f}s: {pdf_path.name} ({size_str})")
+
+        # Post-conversion verification & optional source deletion
+        if delete_source:
+            if verify_pdf(pdf_path, expected_pages=len(valid_imgs)):
+                try:
+                    archive_path.unlink()
+                    print(f"  [✓] Source archive deleted: {archive_path.name}")
+                except Exception as e:
+                    print(f"  [!] Failed to delete source archive: {e}")
+            else:
+                print(f"  [!] Verification failed for '{pdf_path.name}'. Preserving source archive '{archive_path.name}'.")
+
+        return pdf_path
+
+
+def convert_pdf_to_high_dpi(
+    pdf_path: Path,
+    output_dir: Path | None = None,
+    target_dpi: int = 300,
+    quality: int = 100,
+    overwrite: bool = False,
+    page_callback=None,
+    cancel_event: threading.Event | None = None
+) -> Path | None:
+    """
+    Renders an existing PDF at high resolution (300 DPI by default) and recompiles
+    into a crisp, high-clarity PDF: '<Title> [300 DPI].pdf'.
+    Streams rendered pages through a temporary directory for flat RAM usage.
+    """
+    import tempfile
+
+    if cancel_event and cancel_event.is_set():
+        return None
+
+    try:
+        import pypdfium2 as pdfium
+    except ImportError:
+        print("  [!] pypdfium2 is required for high-DPI PDF re-rendering. Run 'pip install pypdfium2'.")
+        return None
+
+    pdf_path = Path(pdf_path).resolve()
+    if not pdf_path.is_file():
+        print(f"  [!] File not found: {pdf_path}")
+        return None
+
+    out_dir = Path(output_dir).resolve() if output_dir else pdf_path.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_pdf_path = out_dir / f"{pdf_path.stem} [{target_dpi} DPI].pdf"
+
+    if out_pdf_path.exists() and not overwrite:
+        print(f"[-] Skipped '{pdf_path.name}': High-DPI PDF already exists ('{out_pdf_path.name}'). Use --overwrite to replace.")
+        if page_callback:
+            page_callback(1, 1, f"Skipped: already exists ({out_pdf_path.name})")
+        return out_pdf_path
+
+    doc = pdfium.PdfDocument(str(pdf_path))
+    total_pages = len(doc)
+    if total_pages == 0:
+        doc.close()
+        return None
+
+    print(f"\n[+] Re-rendering '{pdf_path.name}' at {target_dpi} DPI ({total_pages} pages)...")
+    start_time = time.time()
+    scale = target_dpi / 72.0
+
+    with tempfile.TemporaryDirectory(prefix="pdf_highres_") as temp_dir_str:
+        temp_dir = Path(temp_dir_str)
+        rendered_image_paths = []
+
+        try:
+            for idx in range(total_pages):
+                if cancel_event and cancel_event.is_set():
+                    doc.close()
+                    if out_pdf_path.exists():
+                        try:
+                            out_pdf_path.unlink()
+                        except Exception:
+                            pass
+                    if page_callback:
+                        page_callback(idx, total_pages, "Cancelled by user.")
+                    return None
+
+                page_num = idx + 1
+                if page_callback:
+                    page_callback(page_num, total_pages, f"Rendering page {page_num}/{total_pages} at {target_dpi} DPI...")
+                else:
+                    print_cli_progress_bar(page_num, total_pages, prefix=f"Re-rendering {target_dpi} DPI: ")
+
+                # Render page at 300 DPI
+                page_img = doc[idx].render(scale=scale).to_pil()
+                img_path = temp_dir / f"page_{idx:05d}.jpg"
+                save_q = 98 if quality >= 95 else quality
+                page_img.convert("RGB").save(img_path, "JPEG", quality=save_q, subsampling=0)
+                rendered_image_paths.append(img_path)
+                page_img.close()
+
+            doc.close()
+
+            if cancel_event and cancel_event.is_set():
+                if out_pdf_path.exists():
+                    try:
+                        out_pdf_path.unlink()
+                    except Exception:
+                        pass
+                return None
+
+            if page_callback:
+                page_callback(total_pages, total_pages, f"Compiling {target_dpi} DPI PDF...")
+
+            first_img = Image.open(rendered_image_paths[0])
+            remaining_imgs = [Image.open(p) for p in rendered_image_paths[1:]]
+
+            first_img.save(
+                out_pdf_path,
+                "PDF",
+                resolution=float(target_dpi),
+                save_all=True,
+                append_images=remaining_imgs,
+                quality=quality,
+                subsampling=0
+            )
+
+            first_img.close()
+            for im in remaining_imgs:
+                im.close()
+
+            elapsed = time.time() - start_time
+            size_str = format_size(out_pdf_path.stat().st_size)
+            if page_callback:
+                page_callback(total_pages, total_pages, f"Saved {target_dpi} DPI PDF ({size_str})")
+            else:
+                print_cli_progress_bar(total_pages, total_pages, prefix="Completed: ", suffix=f"Done in {elapsed:.1f}s")
+            print(f"    ✓ High-Resolution {target_dpi} DPI PDF created in {elapsed:.1f}s: {out_pdf_path.name} ({size_str})")
+            return out_pdf_path
+
+        except Exception as e:
+            try:
+                doc.close()
+            except Exception:
+                pass
+            if out_pdf_path.exists():
+                try:
+                    out_pdf_path.unlink()
+                except Exception:
+                    pass
+            print(f"\n  [!] Error re-rendering PDF '{pdf_path.name}': {e}")
+            return None
 
 
 def create_translated_pdf(
@@ -751,7 +1157,12 @@ def main():
         "--dpi",
         type=int,
         default=200,
-        help="Rendering resolution (DPI) for PDF translation (default: 200)."
+        help="Rendering resolution (DPI) for PDF translation or re-rendering (default: 200, use 300 for high-res)."
+    )
+    parser.add_argument(
+        "--high-res", "--rerender",
+        action="store_true",
+        help="Re-render existing PDF(s) into high-resolution versions (300 DPI)."
     )
 
     args = parser.parse_args()
@@ -773,9 +1184,10 @@ def main():
             print("\nOperation cancelled.")
             return
 
-    # Case 1: Drag & drop or CLI arguments provided (Folders or PDF Files)
+    # Case 1: Drag & drop or CLI arguments provided (Folders, CBR Archives, or PDF Files)
     if args.inputs:
         folder_targets = []
+        archive_targets = []
         pdf_targets = []
 
         for item_str in args.inputs:
@@ -783,44 +1195,83 @@ def main():
             if not p.exists():
                 print(f"[!] Path does not exist: {p}")
                 continue
-            if p.is_file() and p.suffix.lower() == '.pdf':
-                pdf_targets.append(p)
+            if p.is_file():
+                ext = p.suffix.lower()
+                if ext == '.pdf':
+                    pdf_targets.append(p)
+                elif ext in ARCHIVE_EXTENSIONS:
+                    archive_targets.append(p)
             elif p.is_dir():
                 if get_image_files_in_folder(p):
                     folder_targets.append(p)
                 else:
                     sub_folders = find_image_folders(p, recursive=True)
                     folder_targets.extend(sub_folders)
+                    sub_archives = find_comic_archives(p, recursive=True)
+                    archive_targets.extend(sub_archives)
                     # Also look for PDFs in subfolders if requested
                     sub_pdfs = find_pdf_files(p, recursive=True)
-                    if sub_pdfs and args.translate:
+                    if sub_pdfs and (args.translate or args.high_res):
                         pdf_targets.extend(sub_pdfs)
 
-        # Process any PDF targets
-        if pdf_targets:
-            import translator
-            print(f"\nProcessing {len(pdf_targets)} PDF file(s) for translation...")
-            for idx, pdf_p in enumerate(pdf_targets, 1):
-                print(f"\n--- PDF [{idx}/{len(pdf_targets)}]: {pdf_p.name} ---")
-                def on_pdf_prog(cur, tot, msg):
+        # Process any Comic Archive targets (CBR, CBZ, etc.)
+        if archive_targets:
+            print(f"\nProcessing {len(archive_targets)} comic archive(s) (CBR/CBZ) to PDF...")
+            for idx, arch_p in enumerate(archive_targets, 1):
+                print(f"\n--- Archive [{idx}/{len(archive_targets)}]: {arch_p.name} ---")
+                def on_arch_prog(cur, tot, msg):
                     print_cli_progress_bar(cur, tot, prefix="Page: ", suffix=msg[:30])
-                try:
-                    out_pdf, guide_data = translator.translate_pdf_file(
+                convert_cbr_to_pdf(
+                    arch_p,
+                    output_dir=output_dir,
+                    overwrite=args.overwrite,
+                    quality=args.quality,
+                    page_callback=on_arch_prog,
+                    delete_source=delete_source
+                )
+
+        # Process any PDF targets (Translation or High-DPI 300 Re-rendering)
+        if pdf_targets:
+            # If high-res / rerender requested
+            if args.high_res or (not args.translate and args.dpi != 200):
+                target_dpi = args.dpi if args.dpi != 200 else 300
+                print(f"\nProcessing {len(pdf_targets)} PDF file(s) for {target_dpi} DPI high-resolution re-rendering...")
+                for idx, pdf_p in enumerate(pdf_targets, 1):
+                    print(f"\n--- PDF [{idx}/{len(pdf_targets)}]: {pdf_p.name} ---")
+                    def on_pdf_hi_prog(cur, tot, msg):
+                        print_cli_progress_bar(cur, tot, prefix=f"Page ({target_dpi} DPI): ", suffix=msg[:30])
+                    convert_pdf_to_high_dpi(
                         pdf_p,
                         output_dir=output_dir,
-                        overwrite=args.overwrite,
+                        target_dpi=target_dpi,
                         quality=args.quality,
-                        mode=args.translate_mode,
-                        src_lang=args.src_lang,
-                        dest_lang=args.dest_lang,
-                        engine=args.engine,
-                        dpi=args.dpi,
-                        page_callback=on_pdf_prog
+                        overwrite=args.overwrite,
+                        page_callback=on_pdf_hi_prog
                     )
-                    if out_pdf:
-                        print(f"  [✓] Translated PDF saved: {out_pdf.name}")
-                except Exception as e:
-                    print(f"  [!] Error translating '{pdf_p.name}': {e}")
+            else:
+                import translator
+                print(f"\nProcessing {len(pdf_targets)} PDF file(s) for translation...")
+                for idx, pdf_p in enumerate(pdf_targets, 1):
+                    print(f"\n--- PDF [{idx}/{len(pdf_targets)}]: {pdf_p.name} ---")
+                    def on_pdf_prog(cur, tot, msg):
+                        print_cli_progress_bar(cur, tot, prefix="Page: ", suffix=msg[:30])
+                    try:
+                        out_pdf, guide_data = translator.translate_pdf_file(
+                            pdf_p,
+                            output_dir=output_dir,
+                            overwrite=args.overwrite,
+                            quality=args.quality,
+                            mode=args.translate_mode,
+                            src_lang=args.src_lang,
+                            dest_lang=args.dest_lang,
+                            engine=args.engine,
+                            dpi=args.dpi,
+                            page_callback=on_pdf_prog
+                        )
+                        if out_pdf:
+                            print(f"  [✓] Translated PDF saved: {out_pdf.name}")
+                    except Exception as e:
+                        print(f"  [!] Error translating '{pdf_p.name}': {e}")
 
         # Process any Folder targets
         if folder_targets:
@@ -844,8 +1295,8 @@ def main():
                         engine=args.engine
                     )
 
-        if not folder_targets and not pdf_targets:
-            print("[-] No image folders or PDF files found in provided arguments.")
+        if not folder_targets and not archive_targets and not pdf_targets:
+            print("[-] No image folders, comic archives, or PDF files found in provided arguments.")
 
     # Case 2: --all or --recursive flag specified without inputs
     elif args.all or args.recursive:

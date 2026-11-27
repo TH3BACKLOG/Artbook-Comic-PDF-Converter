@@ -8,13 +8,19 @@ Includes an **optional Japanese translation & scanlation engine** that can gener
 
 ## ✨ Features
 
-- **⚡ Folder-to-PDF Conversion**:
-  - Automatically names the output PDF after its folder (`<Folder_Name>.pdf`).
-  - Converts entire folders in a fraction of a second.
+- **⚡ Folder & Comic Archive (CBR/CBZ) to PDF Conversion**:
+  - Automatically names the output PDF after its folder or archive (`<Folder_or_Archive_Name>.pdf`).
+  - Full support for `.cbr`, `.cbz`, `.rar`, `.zip`, `.7z`, `.cb7`, and image folders.
+  - Converts entire folders and archives in seconds.
   - Natural page sorting (`Page 1, 2, ... 9, 10` instead of `1, 10, 2`).
   - Full support for `.jpg`, `.png`, `.webp`, `.bmp`, `.tif`, and `.jp2`.
   - Fixes EXIF rotation tags and RGBA/palette transparency (pure white background).
   - Maximum visual clarity: 100% quality with zero chroma subsampling (`subsampling=0`).
+
+- **✨ 300 DPI High-Resolution PDF Re-Rendering**:
+  - Re-render existing PDFs into ultra-sharp 300 DPI high-resolution versions (`<Title> [300 DPI].pdf`).
+  - One-click `✨ Convert to 300 DPI PDF` in GUI and `--high-res` / `--dpi 300` in CLI.
+  - Memory-safe page streaming ensures seamless operation even for massive artbooks.
 
 - **📄 Direct PDF File Translation**:
   - Translate **existing PDF files** directly without manual page extraction!

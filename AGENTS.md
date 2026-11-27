@@ -94,7 +94,11 @@
    - Enforces explicit safety confirmation dialogs before deletion.
    - Pre-deletion verification ensures the generated PDF exists, is readable, and matches page count before raw scans are removed.
    - Safety guards prevent deletion of root, workspace, or system directories.
-3. **Already Converted Detection & User Notifications**:
-   - Checks if an output PDF already exists for target books or translations before processing.
-   - Prompts the user with clear options: Overwrite all, Skip existing, or Cancel batch.
-   - Prevents redundant processing and protects existing library outputs.
+4. **Comic Book Archive Conversion (`.cbr`, `.cbz`, `.rar`, `.7z`)**:
+   - Direct conversion of comic archives (`.cbr`, `.cbz`, `.rar`, `.zip`, `.7z`, `.cb7`, `.cbt`) into high-quality PDFs.
+   - Auto-detects 7-Zip (`C:\Program Files\7-Zip\7z.exe`) and WinRAR unrar with python fallback.
+   - Resilient against truncated or corrupt tail files (skips 0-byte images gracefully).
+5. **High-Resolution 300 DPI PDF Re-Rendering**:
+   - Re-render existing lower-quality PDFs into crisp 300 DPI documents via `pypdfium2`.
+   - Dedicated GUI button `✨ Convert to 300 DPI PDF` and CLI flag `--high-res` / `--dpi 300`.
+   - Page-by-page streaming keeps memory usage flat.
