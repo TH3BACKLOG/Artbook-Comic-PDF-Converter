@@ -27,6 +27,9 @@ Includes an **optional Japanese translation & scanlation engine** that can gener
   - **📄 Existing PDF Files Tab**: Scan and select existing PDFs (or click `➕ Add PDF File(s)...` to browse any PDF).
   - **Current Item Progress Bar**: Real-time per-page tracking as each page is rendered and translated.
   - **Overall Batch Progress Bar**: Real-time tracking across your entire book collection.
+  - **⏹ Process Cancellation**: Safely stop/cancel in-progress conversions or translations at any time via the GUI Cancel button or terminal interrupt, disposing of temporary files cleanly.
+  - **🔍 Duplicate Detection & Prompts**: Warns if output PDFs already exist, letting you Overwrite, Skip, or Cancel with one click.
+  - **🗑 Optional Source Deletion**: Strictly opt-in feature with safety confirmation dialogs to delete raw scan folders only after PDF creation is verified page-for-page.
   - Double-click launcher (`start.bat`).
 
 - **🌐 Optional Translation & Scanlation (Japanese Books & PDFs)**:

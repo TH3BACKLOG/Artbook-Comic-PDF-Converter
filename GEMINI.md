@@ -84,15 +84,17 @@
 
 ---
 
-## 5. Upcoming Feature Roadmap & Backlog (User Requested)
+## 5. Implemented Core Features
 1. **Process Cancellation (`threading.Event` / Cancel Button)**:
-   - Provide a responsive `⏹ Cancel / Stop Process` button in the GUI and graceful CLI termination.
-   - Allows the user to safely interrupt conversion or translation mid-batch or mid-book.
-   - Clean up partial temporary files cleanly without leaving incomplete or corrupt outputs.
+   - Provided responsive `⏹ Stop / Cancel` button in GUI and graceful CLI termination.
+   - Safely interrupts conversion or translation mid-batch or mid-book.
+   - Cleans up partial temporary files without leaving incomplete or corrupt outputs.
 2. **Optional Post-Conversion Source Folder Deletion**:
-   - Add a user-selectable opt-in option (e.g., checkbox in GUI and `--delete-source` flag in CLI) to delete raw scan folders once PDF generation has successfully completed and verified.
-   - Require explicit confirmation dialog before deletion to prevent accidental loss of raw scans.
+   - Opt-in checkbox in GUI and `--delete-source` flag in CLI.
+   - Enforces explicit safety confirmation dialogs before deletion.
+   - Pre-deletion verification ensures the generated PDF exists, is readable, and matches page count before raw scans are removed.
+   - Safety guards prevent deletion of root, workspace, or system directories.
 3. **Already Converted Detection & User Notifications**:
-   - Check if an output PDF already exists for a target book folder or translation item before processing.
-   - Notify the user with a clear prompt/badge/message (e.g. `"Notice: '<Title>.pdf' already exists in destination. Skip or Overwrite?"`).
-   - Prevent redundant work and protect existing converted files.
+   - Checks if an output PDF already exists for target books or translations before processing.
+   - Prompts the user with clear options: Overwrite all, Skip existing, or Cancel batch.
+   - Prevents redundant processing and protects existing library outputs.

@@ -18,6 +18,7 @@ import json
 import base64
 import textwrap
 import tempfile
+import threading
 import urllib.request
 import urllib.parse
 from pathlib import Path
@@ -501,15 +502,20 @@ def translate_pdf_file(
     engine: str = "auto",
     dpi: int = 200,
     page_callback: callable = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[Path | None, list[dict]]:
     """
     Translates an existing PDF file page-by-page.
     Renders pages using pypdfium2, detects and translates Japanese text,
     and typesets English in-place into speech bubbles.
+    Supports cancellation via `cancel_event`.
 
     Returns:
         (translated_pdf_path, list_of_page_translation_metadata)
     """
+    if cancel_event and cancel_event.is_set():
+        return None, []
+
     if not HAS_PDFIUM:
         raise RuntimeError("pypdfium2 is required for PDF translation. Please install it using 'pip install pypdfium2'.")
 
@@ -543,6 +549,17 @@ def translate_pdf_file(
 
         try:
             for idx in range(total_pages):
+                if cancel_event and cancel_event.is_set():
+                    doc.close()
+                    if out_pdf_path.exists():
+                        try:
+                            out_pdf_path.unlink()
+                        except Exception:
+                            pass
+                    if page_callback:
+                        page_callback(idx, total_pages, "Cancelled by user.")
+                    return None, []
+
                 page_num = idx + 1
                 page_name = f"Page {page_num}"
                 
@@ -585,6 +602,14 @@ def translate_pdf_file(
 
             doc.close()
 
+            if cancel_event and cancel_event.is_set():
+                if out_pdf_path.exists():
+                    try:
+                        out_pdf_path.unlink()
+                    except Exception:
+                        pass
+                return None, []
+
             # Compile into final PDF
             if mode in ("replace", "both") and translated_image_paths:
                 if page_callback:
@@ -621,6 +646,11 @@ def translate_pdf_file(
                 doc.close()
             except Exception:
                 pass
+            if out_pdf_path.exists():
+                try:
+                    out_pdf_path.unlink()
+                except Exception:
+                    pass
             raise e
 
 

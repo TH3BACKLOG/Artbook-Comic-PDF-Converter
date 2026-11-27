@@ -74,6 +74,7 @@ class PDFConverterApp:
         # Message queue for background worker updates
         self.log_queue = queue.Queue()
         self.is_processing = False
+        self.cancel_event = threading.Event()
 
         # Discovered items
         self.discovered_folders = []
@@ -113,6 +114,7 @@ class PDFConverterApp:
         style.configure("ProgressPercent.TLabel", font=("Segoe UI", 9, "bold"), foreground="#059669")
         style.configure("Primary.TButton", font=("Segoe UI", 10, "bold"), padding=6)
         style.configure("Action.TButton", font=("Segoe UI", 9, "bold"), padding=5)
+        style.configure("Danger.TButton", font=("Segoe UI", 9, "bold"), foreground="#b91c1c", padding=5)
 
     def _build_ui(self):
         # Main layout container
@@ -234,7 +236,16 @@ class PDFConverterApp:
         ttk.Radiobutton(dpi_frame, text="150 DPI (Fast / Compact File Size)", variable=self.dpi_var, value=150).pack(anchor=tk.W)
 
         self.overwrite_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(pdf_tab, text="Overwrite existing output files", variable=self.overwrite_var).pack(anchor=tk.W, pady=(0, 6))
+        ttk.Checkbutton(pdf_tab, text="Overwrite existing output files", variable=self.overwrite_var).pack(anchor=tk.W, pady=(0, 4))
+
+        self.delete_source_var = tk.BooleanVar(value=False)
+        self.delete_source_cb = ttk.Checkbutton(
+            pdf_tab,
+            text="🗑 Delete image folder after verified PDF creation (Dangerous)",
+            variable=self.delete_source_var,
+            command=self._on_toggle_delete_source
+        )
+        self.delete_source_cb.pack(anchor=tk.W, pady=(0, 6))
 
         ttk.Label(pdf_tab, text="Output Directory:", style="SubHeader.TLabel").pack(anchor=tk.W, pady=(4, 4))
         self.output_same_var = tk.BooleanVar(value=True)
@@ -359,7 +370,16 @@ class PDFConverterApp:
             style="Primary.TButton",
             command=self.start_processing
         )
-        self.start_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self.start_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.cancel_btn = ttk.Button(
+            action_bar,
+            text="⏹ Stop / Cancel",
+            style="Action.TButton",
+            state=tk.DISABLED,
+            command=self.cancel_processing
+        )
+        self.cancel_btn.pack(side=tk.LEFT, padx=(0, 6))
 
         open_folder_btn = ttk.Button(action_bar, text="📂 Open Output Folder", style="Action.TButton", command=self.open_output_folder)
         open_folder_btn.pack(side=tk.LEFT, padx=4)
@@ -378,6 +398,24 @@ class PDFConverterApp:
         log_scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
         self.log("Ready. Select books or PDFs and click the action button to begin.")
+
+    def _on_toggle_delete_source(self):
+        if self.delete_source_var.get():
+            confirm = messagebox.askyesno(
+                "Confirm Opt-In Source Deletion",
+                "CAUTION: If enabled, raw scan folders will be permanently deleted once their PDF has been successfully compiled and verified.\n\n"
+                "Are you sure you want to enable automatic source folder deletion?",
+                default="no"
+            )
+            if not confirm:
+                self.delete_source_var.set(False)
+
+    def cancel_processing(self):
+        if self.is_processing and not self.cancel_event.is_set():
+            self.cancel_event.set()
+            self.cancel_btn.configure(state=tk.DISABLED, text="Cancelling...")
+            self.log("🛑 Cancellation requested! Halting operations after cleaning up temporary files...")
+            self.update_current_progress(0, 1, "Cancelling... disposing temporary files")
 
     def _on_notebook_tab_changed(self, event):
         tab_idx = self.left_notebook.index(self.left_notebook.select())
@@ -574,25 +612,78 @@ class PDFConverterApp:
         dest_code = self.dest_lang_cb.get().split("(")[-1].replace(")", "").strip()
         engine = self.engine_var.get()
 
+        # Duplicate detection check if overwrite is disabled
+        if not overwrite:
+            existing_items = []
+            for f in folders_to_convert:
+                target_pdf = (custom_out if custom_out else f.parent) / f"{f.name}.pdf"
+                if target_pdf.exists():
+                    existing_items.append(f.name)
+
+            if existing_items:
+                preview = "\n".join([f"• {name}" for name in existing_items[:8]])
+                if len(existing_items) > 8:
+                    preview += f"\n... and {len(existing_items) - 8} more."
+                choice = messagebox.askyesnocancel(
+                    "Duplicate Converted Books Detected",
+                    f"{len(existing_items)} of {len(folders_to_convert)} selected book(s) already have PDFs in the destination:\n\n"
+                    f"{preview}\n\n"
+                    "Choose an action:\n"
+                    "• Click 'Yes' to OVERWRITE all existing PDFs.\n"
+                    "• Click 'No' to SKIP existing PDFs and only convert missing ones.\n"
+                    "• Click 'Cancel' to abort conversion.",
+                    default="no"
+                )
+                if choice is None:
+                    self.log("Conversion cancelled by user at duplicate prompt.")
+                    return
+                elif choice is True:
+                    overwrite = True
+                    self.log("User chose to overwrite existing PDFs.")
+                else:
+                    self.log("User chose to skip existing PDFs.")
+
+        # Safety confirmation if delete_source is active
+        delete_source = self.delete_source_var.get()
+        if delete_source:
+            del_confirm = messagebox.askyesno(
+                "Final Confirmation: Delete Source Folders",
+                f"You have enabled source folder deletion for this batch of {len(folders_to_convert)} book(s).\n\n"
+                "All successfully converted and verified image folders will be PERMANENTLY deleted from disk.\n\n"
+                "Proceed with conversion and deletion?",
+                default="no"
+            )
+            if not del_confirm:
+                self.log("Conversion aborted: source deletion was not confirmed.")
+                return
+
+        self.cancel_event.clear()
         self.is_processing = True
         self.start_btn.configure(state=tk.DISABLED, text="⏳ Processing Folders...")
+        self.cancel_btn.configure(state=tk.NORMAL, text="⏹ Stop / Cancel")
 
         self.update_current_progress(0, 1, "Initializing...")
         self.update_overall_progress(0, len(folders_to_convert), f"0 / {len(folders_to_convert)} folders completed")
 
         thread = threading.Thread(
             target=self._folder_worker_process,
-            args=(folders_to_convert, custom_out, overwrite, quality, enable_trans, trans_mode, src_code, dest_code, engine),
+            args=(folders_to_convert, custom_out, overwrite, quality, enable_trans, trans_mode, src_code, dest_code, engine, delete_source),
             daemon=True
         )
         thread.start()
 
-    def _folder_worker_process(self, folders, custom_out, overwrite, quality, enable_trans, trans_mode, src_code, dest_code, engine):
+    def _folder_worker_process(self, folders, custom_out, overwrite, quality, enable_trans, trans_mode, src_code, dest_code, engine, delete_source):
         total = len(folders)
         success_count = 0
+        cancelled = False
         self.log(f"Starting conversion for {total} selected book folder(s)...")
 
         for idx, folder in enumerate(folders, 1):
+            if self.cancel_event.is_set():
+                cancelled = True
+                self.log(f"Batch cancelled by user. Stopped at folder {idx}/{total}.")
+                break
+
             folder_name = folder.name
             self.log(f"[{idx}/{total}] Processing '{folder_name}'...")
             self.update_overall_progress(idx - 1, total, f"Folder {idx} of {total}: '{folder_name}'")
@@ -607,12 +698,20 @@ class PDFConverterApp:
                 output_dir=custom_out,
                 overwrite=overwrite,
                 quality=quality,
-                page_callback=on_page_progress
+                page_callback=on_page_progress,
+                cancel_event=self.cancel_event,
+                delete_source=delete_source
             )
+
+            if self.cancel_event.is_set():
+                cancelled = True
+                self.log(f"Conversion of '{folder_name}' aborted by user.")
+                break
 
             if pdf_path:
                 success_count += 1
-                self.root.after(0, lambda f=folder: self.folder_tree.set(str(f), "status", "Converted ✓"))
+                status_text = "Converted (Source Deleted) ✓" if (delete_source and not folder.exists()) else "Converted ✓"
+                self.root.after(0, lambda f=folder, st=status_text: self.folder_tree.set(str(f), "status", st))
 
                 # 2. Optional Translation step
                 if enable_trans:
@@ -628,8 +727,13 @@ class PDFConverterApp:
                             src_lang=src_code,
                             dest_lang=dest_code,
                             engine=engine,
-                            page_callback=on_page_progress
+                            page_callback=on_page_progress,
+                            cancel_event=self.cancel_event
                         )
+                        if self.cancel_event.is_set():
+                            cancelled = True
+                            break
+
                         if t_pdf:
                             self.log(f"    ✓ Translated PDF created: {t_pdf.name}")
 
@@ -644,6 +748,9 @@ class PDFConverterApp:
                         page_translations = []
 
                         for p_idx, img_path in enumerate(image_files, 1):
+                            if self.cancel_event.is_set():
+                                cancelled = True
+                                break
                             self.update_current_progress(
                                 p_idx,
                                 total_pages,
@@ -657,6 +764,10 @@ class PDFConverterApp:
                             )
                             page_translations.append(trans_data)
 
+                        if cancelled or self.cancel_event.is_set():
+                            cancelled = True
+                            break
+
                         guide_dir = custom_out if custom_out else folder.parent
                         md_path, txt_path = translator.save_translation_guide(folder_name, page_translations, guide_dir)
                         self.log(f"    ✓ Translation companion guide saved: {md_path.name}")
@@ -666,10 +777,16 @@ class PDFConverterApp:
 
             self.update_overall_progress(idx, total, f"{idx} / {total} folders completed")
 
-        self.update_current_progress(100, 100, "All operations finished.")
-        self.update_overall_progress(total, total, f"Finished! {success_count}/{total} books created.")
-        self.log(f"Done! Successfully processed {success_count}/{total} book folder(s).")
-        self.root.after(0, self._on_processing_complete)
+        if cancelled or self.cancel_event.is_set():
+            self.update_current_progress(0, 1, "Cancelled.")
+            self.update_overall_progress(0, total, "Operation cancelled by user.")
+            self.log(f"Operation cancelled by user. Finished {success_count}/{total} book(s) before stopping.")
+            self.root.after(0, lambda: self._on_processing_complete(cancelled=True))
+        else:
+            self.update_current_progress(100, 100, "All operations finished.")
+            self.update_overall_progress(total, total, f"Finished! {success_count}/{total} books created.")
+            self.log(f"Done! Successfully processed {success_count}/{total} book folder(s).")
+            self.root.after(0, lambda: self._on_processing_complete(cancelled=False))
 
     def _start_pdf_translation(self):
         selected_ids = self.pdf_tree.selection()
@@ -689,8 +806,41 @@ class PDFConverterApp:
         dest_code = self.dest_lang_cb.get().split("(")[-1].replace(")", "").strip()
         engine = self.engine_var.get()
 
+        # Duplicate detection check if overwrite is disabled
+        if not overwrite:
+            existing_items = []
+            for p in pdfs_to_translate:
+                target_pdf = (custom_out if custom_out else p.parent) / f"{p.stem} [English Translated].pdf"
+                if target_pdf.exists():
+                    existing_items.append(p.name)
+
+            if existing_items:
+                preview = "\n".join([f"• {name}" for name in existing_items[:8]])
+                if len(existing_items) > 8:
+                    preview += f"\n... and {len(existing_items) - 8} more."
+                choice = messagebox.askyesnocancel(
+                    "Duplicate Translated PDFs Detected",
+                    f"{len(existing_items)} of {len(pdfs_to_translate)} selected PDF(s) already have translated copies:\n\n"
+                    f"{preview}\n\n"
+                    "Choose an action:\n"
+                    "• Click 'Yes' to OVERWRITE all existing translations.\n"
+                    "• Click 'No' to SKIP existing translations and only process missing ones.\n"
+                    "• Click 'Cancel' to abort translation.",
+                    default="no"
+                )
+                if choice is None:
+                    self.log("Translation cancelled by user at duplicate prompt.")
+                    return
+                elif choice is True:
+                    overwrite = True
+                    self.log("User chose to overwrite existing translated PDFs.")
+                else:
+                    self.log("User chose to skip existing translated PDFs.")
+
+        self.cancel_event.clear()
         self.is_processing = True
         self.start_btn.configure(state=tk.DISABLED, text="⏳ Translating PDFs...")
+        self.cancel_btn.configure(state=tk.NORMAL, text="⏹ Stop / Cancel")
 
         self.update_current_progress(0, 1, "Initializing PDF translation...")
         self.update_overall_progress(0, len(pdfs_to_translate), f"0 / {len(pdfs_to_translate)} PDFs completed")
@@ -705,9 +855,15 @@ class PDFConverterApp:
     def _pdf_worker_process(self, pdfs, custom_out, overwrite, quality, dpi, trans_mode, src_code, dest_code, engine):
         total = len(pdfs)
         success_count = 0
+        cancelled = False
         self.log(f"Starting direct translation for {total} selected PDF file(s)...")
 
         for idx, pdf_p in enumerate(pdfs, 1):
+            if self.cancel_event.is_set():
+                cancelled = True
+                self.log(f"PDF translation batch cancelled by user. Stopped at PDF {idx}/{total}.")
+                break
+
             pdf_name = pdf_p.name
             self.log(f"[{idx}/{total}] Translating PDF: '{pdf_name}' (mode: {trans_mode}, {dpi} DPI)...")
             self.update_overall_progress(idx - 1, total, f"PDF {idx} of {total}: '{pdf_name}'")
@@ -727,8 +883,13 @@ class PDFConverterApp:
                     dest_lang=dest_code,
                     engine=engine,
                     dpi=dpi,
-                    page_callback=on_page_progress
+                    page_callback=on_page_progress,
+                    cancel_event=self.cancel_event
                 )
+
+                if self.cancel_event.is_set():
+                    cancelled = True
+                    break
 
                 if out_pdf or (trans_mode == "guide" and guide_data):
                     success_count += 1
@@ -748,19 +909,30 @@ class PDFConverterApp:
 
             self.update_overall_progress(idx, total, f"{idx} / {total} PDFs completed")
 
-        self.update_current_progress(100, 100, "All PDF operations finished.")
-        self.update_overall_progress(total, total, f"Finished! {success_count}/{total} PDF(s) translated.")
-        self.log(f"Done! Successfully processed {success_count}/{total} PDF file(s).")
-        self.root.after(0, self._on_processing_complete)
+        if cancelled or self.cancel_event.is_set():
+            self.update_current_progress(0, 1, "Cancelled.")
+            self.update_overall_progress(0, total, "Translation cancelled by user.")
+            self.log(f"Translation cancelled by user. Finished {success_count}/{total} PDF(s) before stopping.")
+            self.root.after(0, lambda: self._on_processing_complete(cancelled=True))
+        else:
+            self.update_current_progress(100, 100, "All PDF operations finished.")
+            self.update_overall_progress(total, total, f"Finished! {success_count}/{total} PDF(s) translated.")
+            self.log(f"Done! Successfully processed {success_count}/{total} PDF file(s).")
+            self.root.after(0, lambda: self._on_processing_complete(cancelled=False))
 
-    def _on_processing_complete(self):
+    def _on_processing_complete(self, cancelled=False):
         self.is_processing = False
+        self.cancel_event.clear()
+        self.cancel_btn.configure(state=tk.DISABLED, text="⏹ Stop / Cancel")
         tab_idx = self.left_notebook.index(self.left_notebook.select())
         if tab_idx == 0:
             self.start_btn.configure(state=tk.NORMAL, text="🚀 Convert Selected Folders to PDF")
         else:
             self.start_btn.configure(state=tk.NORMAL, text="🌐 Translate Selected PDF Files")
-        messagebox.showinfo("Complete", "Processing has finished successfully!")
+        if cancelled:
+            messagebox.showwarning("Cancelled", "Operation was cancelled by user. Partial temporary files were discarded cleanly.")
+        else:
+            messagebox.showinfo("Complete", "Processing has finished successfully!")
 
     def open_output_folder(self):
         target = self.current_dir
