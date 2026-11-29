@@ -10,10 +10,15 @@ import sys
 import re
 import time
 import shutil
+import hashlib
 import threading
 import argparse
 from pathlib import Path
+from collections import defaultdict
 from PIL import Image, ImageOps
+
+# Disable decompression bomb limits for large scans / foldouts
+Image.MAX_IMAGE_PIXELS = None
 
 # Supported image extensions
 IMAGE_EXTENSIONS = {
@@ -31,6 +36,13 @@ try:
     HAS_IMG2PDF = True
 except ImportError:
     HAS_IMG2PDF = False
+
+# Optional safe trash disposal via send2trash
+try:
+    import send2trash
+    HAS_SEND2TRASH = True
+except ImportError:
+    HAS_SEND2TRASH = False
 
 
 def print_cli_progress_bar(current: int, total: int, prefix: str = '', suffix: str = '', bar_length: int = 30):
@@ -421,25 +433,285 @@ def is_pdf_already_300_dpi(pdf_path: Path, threshold_dpi: int = 295) -> tuple[bo
     return False, f"{est_dpi} DPI" if est_dpi else "Standard resolution"
 
 
-def delete_source_folder(folder: Path) -> bool:
+def safe_delete_path(target: Path, to_trash: bool = True) -> tuple[bool, str]:
+    """
+    Safely deletes a file or directory with built-in safety guards.
+    Sends to Windows Recycle Bin if `to_trash=True` and `send2trash` is installed,
+    otherwise permanently deletes.
+    Returns (success: bool, message: str).
+    """
+    try:
+        resolved = Path(target).resolve()
+        if not resolved.exists():
+            return False, f"File or folder does not exist: {target}"
+
+        # Safety guards: Never delete system, drive root, or protected workspace folders
+        protected_names = {
+            "Books", "0. Artbook-Comic-PDF-Converter", "0. Needs Conversion", 
+            "0. output", "0. Translated", "Windows", "Program Files", "System32",
+            "Desktop", "Documents", "Downloads"
+        }
+        if resolved == resolved.parent or resolved.name in protected_names or resolved.name.startswith(".git"):
+            return False, f"Safety guard prevented deletion of protected target: {resolved.name}"
+
+        # Check if in recycle bin mode
+        if to_trash and HAS_SEND2TRASH:
+            send2trash.send2trash(str(resolved))
+            return True, f"Moved to Recycle Bin: {resolved.name}"
+        else:
+            if resolved.is_dir():
+                shutil.rmtree(resolved)
+            else:
+                resolved.unlink()
+            return True, f"Permanently deleted: {resolved.name}"
+    except Exception as e:
+        return False, f"Deletion failed for '{Path(target).name}': {e}"
+
+
+def delete_source_folder(folder: Path, to_trash: bool = True) -> bool:
     """
     Safely removes a source image folder after verified PDF creation.
     Guards against accidental deletion of root or protected workspace directories.
     """
-    try:
-        resolved = folder.resolve()
-        # Safety guards: never delete root, system, or core workspace directories
-        if resolved == resolved.parent or resolved.name in (
-            "Books", "0. Artbook-Comic-PDF-Converter", "0. Needs Conversion", "0. output"
-        ):
-            print(f"  [!] Safety check prevented deletion of protected directory: {resolved}")
-            return False
-        shutil.rmtree(resolved)
-        print(f"  [✓] Source folder deleted: {resolved.name}")
-        return True
-    except Exception as e:
-        print(f"  [!] Failed to delete source folder '{folder.name}': {e}")
+    success, msg = safe_delete_path(folder, to_trash=to_trash)
+    if success:
+        print(f"  [✓] Source folder {msg}")
+    else:
+        print(f"  [!] {msg}")
+    return success
+
+
+def normalize_book_stem(stem: str) -> str:
+    """Normalizes a book filename stem by stripping tag suffixes like [300 DPI], [English Translated], etc."""
+    s = re.sub(r'\s*\[300\s*dpi\]', '', stem, flags=re.IGNORECASE)
+    s = re.sub(r'\s*\[.*?(translated|english).*?\]', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'[\s_\-]+', ' ', s).strip().lower()
+    return s
+
+
+def find_all_duplicates(
+    search_dirs: list[Path] | Path,
+    recursive: bool = True,
+    include_related_dirs: bool = True,
+    extra_dirs: list[Path] | None = None,
+    check_300_dpi: bool = True,
+    check_archives: bool = True,
+    check_exact: bool = True,
+    check_folders: bool = False
+) -> list[dict]:
+    """
+    Scans directories and subfolders for duplicate / redundant items:
+    1. Superseded lower-res PDFs (where <name> [300 DPI].pdf exists)
+    2. Converted archives (where <archive_stem>.pdf exists across any scanned or related folder)
+    3. Converted scan folders (where <folder_name>.pdf exists)
+    4. Exact binary duplicate files (matching size & SHA-256)
+    """
+    if isinstance(search_dirs, (str, Path)):
+        search_dirs = [Path(search_dirs)]
+
+    target_paths = [Path(d).resolve() for d in search_dirs if Path(d).exists()]
+    if not target_paths:
+        return []
+
+    # Gather related directories (0. output, 0. Translated, workspace root) for cross-folder matching
+    all_scan_dirs = list(target_paths)
+    if extra_dirs:
+        for ed in extra_dirs:
+            ed_path = Path(ed).resolve()
+            if ed_path.exists() and ed_path not in all_scan_dirs:
+                all_scan_dirs.append(ed_path)
+
+    if include_related_dirs:
+        related_candidates = set()
+        for t in target_paths:
+            # Check parent, siblings, and common output folders
+            p = t if t.is_dir() else t.parent
+            parents_to_check = [p, p.parent, p.parent.parent] if len(p.parents) >= 2 else [p, p.parent]
+            for par in parents_to_check:
+                if par and par.exists() and par.is_dir():
+                    for rel_name in ("0. output", "0. Translated", "0. Needs Conversion"):
+                        cand = par / rel_name
+                        if cand.exists() and cand.is_dir():
+                            related_candidates.add(cand.resolve())
+                    # If par looks like Books workspace root
+                    if (par / "0. output").exists() or (par / "0. Needs Conversion").exists() or (par / "0. Artbook-Comic-PDF-Converter").exists():
+                        related_candidates.add(par.resolve())
+
+        for rc in related_candidates:
+            if rc not in all_scan_dirs:
+                all_scan_dirs.append(rc)
+
+    all_files = []
+    all_subdirs = []
+    seen_paths = set()
+
+    for s_path in all_scan_dirs:
+        if not s_path.exists():
+            continue
+        if s_path.is_file():
+            if s_path not in seen_paths:
+                seen_paths.add(s_path)
+                all_files.append(s_path)
+            continue
+
+        file_iter = s_path.rglob('*') if recursive else s_path.glob('*')
+        for p in file_iter:
+            if '.git' in p.parts:
+                continue
+            if p.is_file() and p not in seen_paths:
+                seen_paths.add(p)
+                all_files.append(p)
+            elif p.is_dir() and check_folders:
+                all_subdirs.append(p)
+
+    def is_in_target_scope(item_path: Path) -> bool:
+        """Determines if a candidate duplicate is within the user's targeted search scope."""
+        res = item_path.resolve()
+        for tp in target_paths:
+            if tp == res or tp in res.parents or (not recursive and res.parent == tp):
+                return True
         return False
+
+    results = []
+    dupe_seen_paths = set()
+
+    # Pre-index all PDFs for fast cross-folder matching
+    all_pdfs = {p.resolve(): p for p in all_files if p.suffix.lower() == '.pdf'}
+    all_pdfs_by_clean_stem = defaultdict(list)
+    all_pdfs_by_exact_stem = defaultdict(list)
+    for p in all_pdfs.values():
+        if p.stat().st_size > 1024:
+            clean = normalize_book_stem(p.stem)
+            all_pdfs_by_clean_stem[clean].append(p)
+            all_pdfs_by_exact_stem[p.stem.lower()].append(p)
+
+    # 1. Superseded 300 DPI duplicates
+    if check_300_dpi:
+        for p in all_pdfs.values():
+            if re.search(r'\[300\s*dpi\]', p.stem, re.IGNORECASE):
+                base_name = re.sub(r'\s*\[300\s*dpi\]', '', p.stem, flags=re.IGNORECASE).strip().lower() + '.pdf'
+                base_clean = normalize_book_stem(p.stem)
+                for other in all_pdfs.values():
+                    if other != p and other not in dupe_seen_paths:
+                        # Match either by filename or normalized stem
+                        matches = (other.name.lower() == base_name) or (normalize_book_stem(other.stem) == base_clean and not re.search(r'\[300\s*dpi\]', other.stem, re.IGNORECASE))
+                        if matches and is_in_target_scope(other):
+                            dupe_seen_paths.add(other)
+                            results.append({
+                                'id': str(other),
+                                'type': 'superseded_300',
+                                'type_label': 'Lower-Res PDF ([300 DPI] Exists)',
+                                'duplicate_path': other,
+                                'kept_path': p,
+                                'duplicate_size': other.stat().st_size,
+                                'duplicate_size_str': format_size(other.stat().st_size),
+                                'kept_size': p.stat().st_size,
+                                'kept_size_str': format_size(p.stat().st_size),
+                                'details': f"Original PDF replaced by crisp 300 DPI version ({format_size(p.stat().st_size)})"
+                            })
+
+    # 2. Converted Comic Archives (CBR/CBZ/etc. where PDF exists across folders)
+    if check_archives:
+        for a in all_files:
+            if a.suffix.lower() in ARCHIVE_EXTENSIONS and a not in dupe_seen_paths and is_in_target_scope(a):
+                clean_stem = normalize_book_stem(a.stem)
+                raw_stem = a.stem.lower()
+
+                # Find match in clean or exact stems
+                candidates = all_pdfs_by_clean_stem.get(clean_stem, []) or all_pdfs_by_exact_stem.get(raw_stem, [])
+                if candidates:
+                    # Prefer 300 DPI or largest PDF
+                    candidates.sort(key=lambda x: (1 if '[300 dpi]' in x.name.lower() else 0, x.stat().st_size), reverse=True)
+                    pdf_match = candidates[0]
+                    dupe_seen_paths.add(a)
+                    results.append({
+                        'id': str(a),
+                        'type': 'converted_archive',
+                        'type_label': 'Comic Archive (PDF Exists)',
+                        'duplicate_path': a,
+                        'kept_path': pdf_match,
+                        'duplicate_size': a.stat().st_size,
+                        'duplicate_size_str': format_size(a.stat().st_size),
+                        'kept_size': pdf_match.stat().st_size,
+                        'kept_size_str': format_size(pdf_match.stat().st_size),
+                        'details': f"Archive already compiled into '{pdf_match.name}'"
+                    })
+
+    # 3. Converted Folders (where <folder_name>.pdf exists across folders)
+    if check_folders and all_subdirs:
+        for f in all_subdirs:
+            if f.name in ("0. Artbook-Comic-PDF-Converter", "0. Needs Conversion", "0. output", "0. Translated", "logs"):
+                continue
+            if not is_in_target_scope(f):
+                continue
+            clean_stem = normalize_book_stem(f.name)
+            raw_stem = f.name.lower()
+            candidates = all_pdfs_by_clean_stem.get(clean_stem, []) or all_pdfs_by_exact_stem.get(raw_stem, [])
+            if candidates:
+                candidates.sort(key=lambda x: (1 if '[300 dpi]' in x.name.lower() else 0, x.stat().st_size), reverse=True)
+                pdf_match = candidates[0]
+                f_size = sum(p.stat().st_size for p in f.rglob('*') if p.is_file())
+                results.append({
+                    'id': str(f),
+                    'type': 'converted_folder',
+                    'type_label': 'Scan Folder (PDF Exists)',
+                    'duplicate_path': f,
+                    'kept_path': pdf_match,
+                    'duplicate_size': f_size,
+                    'duplicate_size_str': format_size(f_size),
+                    'kept_size': pdf_match.stat().st_size,
+                    'kept_size_str': format_size(pdf_match.stat().st_size),
+                    'details': f"Image folder already compiled into '{pdf_match.name}'"
+                })
+
+    # 4. Exact Binary File Duplicates (Matching Size & SHA-256)
+    if check_exact:
+        by_size = defaultdict(list)
+        for p in all_files:
+            if p not in dupe_seen_paths and p.is_file() and p.stat().st_size > 1024:
+                by_size[p.stat().st_size].append(p)
+
+        for size, plist in by_size.items():
+            if len(plist) > 1:
+                by_quick_hash = defaultdict(list)
+                for p in plist:
+                    try:
+                        with open(p, 'rb') as fp:
+                            h = hashlib.sha256(fp.read(1024 * 1024)).hexdigest()
+                        by_quick_hash[h].append(p)
+                    except Exception:
+                        pass
+                for qh, qlist in by_quick_hash.items():
+                    if len(qlist) > 1:
+                        full_hashes = defaultdict(list)
+                        for p in qlist:
+                            try:
+                                h_full = hashlib.sha256(p.read_bytes()).hexdigest()
+                                full_hashes[h_full].append(p)
+                            except Exception:
+                                pass
+                        for fh, matched in full_hashes.items():
+                            if len(matched) > 1:
+                                # Pick kept item: prefer one outside target scope or first one
+                                matched.sort(key=lambda x: (0 if is_in_target_scope(x) else -1, str(x)))
+                                kept = matched[0]
+                                for dup in matched[1:]:
+                                    if dup not in dupe_seen_paths and is_in_target_scope(dup):
+                                        dupe_seen_paths.add(dup)
+                                        results.append({
+                                            'id': str(dup),
+                                            'type': 'exact_file',
+                                            'type_label': 'Exact File Duplicate',
+                                            'duplicate_path': dup,
+                                            'kept_path': kept,
+                                            'duplicate_size': dup.stat().st_size,
+                                            'duplicate_size_str': format_size(dup.stat().st_size),
+                                            'kept_size': kept.stat().st_size,
+                                            'kept_size_str': format_size(kept.stat().st_size),
+                                            'details': f"Identical SHA-256 checksum with '{kept.name}'"
+                                        })
+
+    return results
 
 
 def convert_folder_to_pdf(
@@ -561,23 +833,27 @@ def convert_folder_to_pdf(
         if page_callback:
             page_callback(total_images, total_images, "Writing and compiling PDF...")
 
-        first_img = valid_imgs[0]
-        remaining_imgs = valid_imgs[1:] if len(valid_imgs) > 1 else []
+        try:
+            first_img = valid_imgs[0]
+            remaining_imgs = valid_imgs[1:] if len(valid_imgs) > 1 else []
 
-        # Save as PDF with maximum quality (subsampling=0 preserves crisp text/lines)
-        first_img.save(
-            pdf_path,
-            "PDF",
-            resolution=100.0,
-            save_all=True,
-            append_images=remaining_imgs,
-            quality=quality,
-            subsampling=0
-        )
-
-        # Close all opened images to free RAM immediately
-        for im in valid_imgs:
-            im.close()
+            # Save as PDF with maximum quality (subsampling=0 preserves crisp text/lines)
+            first_img.save(
+                pdf_path,
+                "PDF",
+                resolution=100.0,
+                save_all=True,
+                append_images=remaining_imgs,
+                quality=quality,
+                subsampling=0
+            )
+        finally:
+            # Close all opened images to free RAM immediately
+            for im in valid_imgs:
+                try:
+                    im.close()
+                except Exception:
+                    pass
 
         elapsed = time.time() - start_time
         size_str = format_size(pdf_path.stat().st_size)
@@ -644,7 +920,7 @@ def convert_cbr_to_pdf(
     if page_callback:
         page_callback(0, 1, f"Extracting '{archive_path.name}'...")
 
-    with tempfile.TemporaryDirectory(prefix="cbr_extract_") as temp_dir_str:
+    with tempfile.TemporaryDirectory(prefix="cbr_extract_", ignore_cleanup_errors=True) as temp_dir_str:
         temp_dir = Path(temp_dir_str)
         image_paths = extract_archive_images(archive_path, temp_dir)
         total_images = len(image_paths)
@@ -695,21 +971,25 @@ def convert_cbr_to_pdf(
         if page_callback:
             page_callback(total_images, total_images, "Writing and compiling PDF...")
 
-        first_img = valid_imgs[0]
-        remaining_imgs = valid_imgs[1:] if len(valid_imgs) > 1 else []
+        try:
+            first_img = valid_imgs[0]
+            remaining_imgs = valid_imgs[1:] if len(valid_imgs) > 1 else []
 
-        first_img.save(
-            pdf_path,
-            "PDF",
-            resolution=100.0,
-            save_all=True,
-            append_images=remaining_imgs,
-            quality=quality,
-            subsampling=0
-        )
-
-        for im in valid_imgs:
-            im.close()
+            first_img.save(
+                pdf_path,
+                "PDF",
+                resolution=100.0,
+                save_all=True,
+                append_images=remaining_imgs,
+                quality=quality,
+                subsampling=0
+            )
+        finally:
+            for im in valid_imgs:
+                try:
+                    im.close()
+                except Exception:
+                    pass
 
         elapsed = time.time() - start_time
         size_str = format_size(pdf_path.stat().st_size)
@@ -724,11 +1004,11 @@ def convert_cbr_to_pdf(
         # Post-conversion verification & optional source deletion
         if delete_source:
             if verify_pdf(pdf_path, expected_pages=len(valid_imgs)):
-                try:
-                    archive_path.unlink()
-                    print(f"  [✓] Source archive deleted: {archive_path.name}")
-                except Exception as e:
-                    print(f"  [!] Failed to delete source archive: {e}")
+                success, del_msg = safe_delete_path(archive_path, to_trash=True)
+                if success:
+                    print(f"  [✓] Source archive {del_msg}")
+                else:
+                    print(f"  [!] {del_msg}")
             else:
                 print(f"  [!] Verification failed for '{pdf_path.name}'. Preserving source archive '{archive_path.name}'.")
 
@@ -742,7 +1022,9 @@ def convert_pdf_to_high_dpi(
     quality: int = 100,
     overwrite: bool = False,
     page_callback=None,
-    cancel_event: threading.Event | None = None
+    cancel_event: threading.Event | None = None,
+    delete_source: bool = False,
+    to_trash: bool = True
 ) -> Path | None:
     """
     Renders an existing PDF at high resolution (300 DPI by default) and recompiles
@@ -775,7 +1057,7 @@ def convert_pdf_to_high_dpi(
             print(f"[-] Skipped '{pdf_path.name}': High-DPI PDF already exists ('{out_pdf_path.name}'). Use --overwrite to replace.")
             if page_callback:
                 page_callback(1, 1, f"Notice: 300 DPI PDF already exists ({out_pdf_path.name})")
-            return None
+            return out_pdf_path
 
         # Check if source PDF is already 300+ DPI
         already_300, reason = is_pdf_already_300_dpi(pdf_path, threshold_dpi=target_dpi - 5)
@@ -783,7 +1065,7 @@ def convert_pdf_to_high_dpi(
             print(f"[-] Notice: '{pdf_path.name}' is already {target_dpi} DPI ({reason}). Skipped. Use --overwrite to re-render.")
             if page_callback:
                 page_callback(1, 1, f"Notice: Already {target_dpi} DPI ({reason})")
-            return None
+            return pdf_path
 
     doc = pdfium.PdfDocument(str(pdf_path))
     total_pages = len(doc)
@@ -795,7 +1077,7 @@ def convert_pdf_to_high_dpi(
     start_time = time.time()
     scale = target_dpi / 72.0
 
-    with tempfile.TemporaryDirectory(prefix="pdf_highres_") as temp_dir_str:
+    with tempfile.TemporaryDirectory(prefix="pdf_highres_", ignore_cleanup_errors=True) as temp_dir_str:
         temp_dir = Path(temp_dir_str)
         rendered_image_paths = []
 
@@ -839,22 +1121,38 @@ def convert_pdf_to_high_dpi(
             if page_callback:
                 page_callback(total_pages, total_pages, f"Compiling {target_dpi} DPI PDF...")
 
-            first_img = Image.open(rendered_image_paths[0])
-            remaining_imgs = [Image.open(p) for p in rendered_image_paths[1:]]
+            # Strategy 1: Fast & lossless direct stream copy via img2pdf
+            if HAS_IMG2PDF:
+                with open(out_pdf_path, 'wb') as f:
+                    f.write(img2pdf.convert([str(p) for p in rendered_image_paths]))
+            else:
+                # Strategy 2: High-Quality Pillow assembly with guaranteed cleanup
+                first_img = None
+                remaining_imgs = []
+                try:
+                    first_img = Image.open(rendered_image_paths[0])
+                    remaining_imgs = [Image.open(p) for p in rendered_image_paths[1:]]
 
-            first_img.save(
-                out_pdf_path,
-                "PDF",
-                resolution=float(target_dpi),
-                save_all=True,
-                append_images=remaining_imgs,
-                quality=quality,
-                subsampling=0
-            )
-
-            first_img.close()
-            for im in remaining_imgs:
-                im.close()
+                    first_img.save(
+                        out_pdf_path,
+                        "PDF",
+                        resolution=float(target_dpi),
+                        save_all=True,
+                        append_images=remaining_imgs,
+                        quality=quality,
+                        subsampling=0
+                    )
+                finally:
+                    if first_img:
+                        try:
+                            first_img.close()
+                        except Exception:
+                            pass
+                    for im in remaining_imgs:
+                        try:
+                            im.close()
+                        except Exception:
+                            pass
 
             elapsed = time.time() - start_time
             size_str = format_size(out_pdf_path.stat().st_size)
@@ -863,6 +1161,18 @@ def convert_pdf_to_high_dpi(
             else:
                 print_cli_progress_bar(total_pages, total_pages, prefix="Completed: ", suffix=f"Done in {elapsed:.1f}s")
             print(f"    ✓ High-Resolution {target_dpi} DPI PDF created in {elapsed:.1f}s: {out_pdf_path.name} ({size_str})")
+
+            # Post-conversion verification & optional original PDF deletion
+            if delete_source and out_pdf_path.resolve() != pdf_path.resolve():
+                if verify_pdf(out_pdf_path, expected_pages=total_pages):
+                    success, del_msg = safe_delete_path(pdf_path, to_trash=to_trash)
+                    if success:
+                        print(f"    [✓] Original PDF {del_msg}")
+                    else:
+                        print(f"    [!] {del_msg}")
+                else:
+                    print(f"    [!] Verification failed for '{out_pdf_path.name}'. Preserving original PDF '{pdf_path.name}'.")
+
             return out_pdf_path
 
         except Exception as e:
@@ -1233,9 +1543,71 @@ def main():
         action="store_true",
         help="Re-render existing PDF(s) into high-resolution versions (300 DPI)."
     )
+    parser.add_argument(
+        "--delete-source-pdf",
+        action="store_true",
+        help="Delete original PDF after successful, verified 300 DPI conversion (moved to Recycle Bin by default)."
+    )
+    parser.add_argument(
+        "--find-duplicates",
+        action="store_true",
+        help="Scan and list duplicate files (superseded lower-res PDFs, converted archives, exact duplicates)."
+    )
+    parser.add_argument(
+        "--clean-duplicates",
+        action="store_true",
+        help="Scan and delete duplicate files (with confirmation, sent to Recycle Bin)."
+    )
+    parser.add_argument(
+        "--permanent-delete",
+        action="store_true",
+        help="Permanently delete duplicate files instead of moving them to the Recycle Bin."
+    )
 
     args = parser.parse_args()
     output_dir = Path(args.output) if args.output else None
+
+    # Handle duplicate scan / clean commands
+    if args.find_duplicates or args.clean_duplicates:
+        search_dirs = [output_dir] if output_dir else [Path.cwd()]
+        if args.inputs:
+            search_dirs = [Path(p.strip('"\'')) for p in args.inputs]
+        print(f"\n[+] Scanning for duplicate and redundant files in: {', '.join(str(d) for d in search_dirs)}...")
+        dupes = find_all_duplicates(search_dirs, check_300_dpi=True, check_archives=True, check_exact=True)
+        if not dupes:
+            print("  ✓ No duplicate or redundant files found.")
+            return
+
+        print(f"\nFound {len(dupes)} duplicate/redundant item(s):")
+        total_space = sum(d['duplicate_size'] for d in dupes)
+        for idx, d in enumerate(dupes, 1):
+            print(f"  [{idx}] {d['type_label']}: {d['duplicate_path'].name} ({d['duplicate_size_str']})")
+            print(f"      Preserved: {d['kept_path'].name} ({d['kept_size_str']})")
+            print(f"      Path: {d['duplicate_path']}")
+
+        print(f"\nTotal Recoverable Disk Space: {format_size(total_space)}")
+
+        if args.clean_duplicates:
+            to_trash = not args.permanent_delete
+            dest_mode = "Recycle Bin" if (to_trash and HAS_SEND2TRASH) else "PERMANENT DELETION"
+            print(f"\nDisposal Mode: {dest_mode}")
+            try:
+                confirm = input(f"Proceed with deleting {len(dupes)} duplicate file(s)? [y/N]: ").strip().lower()
+                if confirm in ('y', 'yes'):
+                    deleted_count = 0
+                    for d in dupes:
+                        success, msg = safe_delete_path(d['duplicate_path'], to_trash=to_trash)
+                        if success:
+                            deleted_count += 1
+                            print(f"  [✓] {msg}")
+                        else:
+                            print(f"  [!] {msg}")
+                    print(f"\nDone! Safely removed {deleted_count}/{len(dupes)} duplicate file(s).")
+                else:
+                    print("Duplicate deletion cancelled by user.")
+            except KeyboardInterrupt:
+                print("\nOperation cancelled.")
+        return
 
     # Safety confirmation if --delete-source specified via command-line
     delete_source = args.delete_source
@@ -1353,7 +1725,8 @@ def main():
                         target_dpi=target_dpi,
                         quality=args.quality,
                         overwrite=args.overwrite,
-                        page_callback=on_pdf_hi_prog
+                        page_callback=on_pdf_hi_prog,
+                        delete_source=args.delete_source_pdf
                     )
             else:
                 import translator

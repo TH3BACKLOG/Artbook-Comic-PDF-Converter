@@ -8,6 +8,8 @@ and existing PDF files with real-time dual progress bars (Current Book & Overall
 import os
 import sys
 import time
+import json
+import re
 import queue
 import threading
 import traceback
@@ -25,6 +27,122 @@ LOGS_DIR = SCRIPT_DIR / "logs"
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
 ERROR_LOG_PATH = LOGS_DIR / "error.log"
 ACTIVITY_LOG_PATH = LOGS_DIR / "activity.log"
+SETTINGS_PATH = SCRIPT_DIR / "settings.json"
+
+DEFAULT_SETTINGS = {
+    "dark_mode": False,
+    "last_dir": "",
+    "quality": 100,
+    "dpi": 200,
+    "overwrite": False,
+    "delete_source": False,
+    "delete_orig_pdf": False,
+    "output_same": True,
+    "custom_output_dir": "",
+    "enable_trans": False,
+    "trans_mode": "replace",
+    "src_lang_idx": 0,
+    "dest_lang_idx": 0,
+    "engine": "auto",
+    "dupe_scan_recursive": True,
+    "dupe_scan_workspace": True,
+    "dupe_include_related": True,
+    "dupe_chk_300": True,
+    "dupe_chk_arch": True,
+    "dupe_chk_fold": False,
+    "dupe_chk_exact": True,
+    "dupe_to_trash": True,
+    "dupe_extra_dirs": [],
+}
+
+# Ranking order for status column sorting (Ready groups at the top)
+STATUS_ORDER = {
+    "ready": 0,
+    "translating...": 1,
+    "converting...": 2,
+    "already converted": 3,
+    "already 300 dpi ✓": 4,
+    "already translated": 5,
+    "translated & 300 dpi ✓": 6,
+    "300 dpi (exists) ✓": 7,
+    "done ✓": 8,
+    "converted ✓": 9,
+    "300 dpi ✓": 10,
+    "skipped": 11,
+    "error ✗": 12,
+    "failed ✗": 13,
+}
+
+
+def parse_size_to_bytes(s: str) -> int:
+    """Parses human readable size string like '51.5 MB' into integer bytes."""
+    try:
+        parts = str(s).strip().split()
+        if not parts:
+            return 0
+        num = float(parts[0].replace(",", ""))
+        unit = parts[1].upper() if len(parts) > 1 else ""
+        mult = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3, "TB": 1024**4}.get(unit, 1)
+        return int(num * mult)
+    except Exception:
+        return 0
+
+
+def parse_first_num(s: str) -> int:
+    """Extracts first numerical integer from string e.g. '45 imgs' -> 45."""
+    try:
+        m = re.search(r'\d+', str(s))
+        return int(m.group()) if m else 0
+    except Exception:
+        return 0
+
+
+def get_treeview_sort_key(val, col_type: str):
+    """Computes comparison sort key based on column type."""
+    s = str(val).strip()
+    if col_type == "status":
+        lower_s = s.lower()
+        order = STATUS_ORDER.get(lower_s, 50)
+        return (order, lower_s)
+    elif col_type == "num":
+        return parse_first_num(s)
+    elif col_type == "size":
+        return parse_size_to_bytes(s)
+    elif col_type == "check":
+        return 0 if "[✓]" in s else 1
+    else:
+        return s.lower()
+
+
+def setup_treeview_sorting(tree: ttk.Treeview, column_types: dict[str, str]):
+    """
+    Hooks click events on treeview column headers to sort ascending / descending.
+    column_types: dict of {column_id: 'str' | 'num' | 'status' | 'size' | 'check'}.
+    """
+    sort_states = {col: False for col in column_types}
+
+    def _do_sort(col, col_type):
+        is_reverse = sort_states[col]
+        items = [(get_treeview_sort_key(tree.set(k, col), col_type), k) for k in tree.get_children('')]
+        items.sort(key=lambda t: t[0], reverse=is_reverse)
+
+        for index, (_, k) in enumerate(items):
+            tree.move(k, '', index)
+
+        sort_states[col] = not is_reverse
+
+        # Update directional arrows on headings
+        for c in tree["columns"]:
+            heading_text = tree.heading(c)["text"]
+            clean_text = heading_text.replace(" ▲", "").replace(" ▼", "")
+            if c == col:
+                arrow = " ▼" if is_reverse else " ▲"
+                tree.heading(c, text=clean_text + arrow)
+            else:
+                tree.heading(c, text=clean_text)
+
+    for col_name, c_type in column_types.items():
+        tree.heading(col_name, command=lambda c=col_name, t=c_type: _do_sort(c, t))
 
 
 def log_exception(exc_type, exc_value, exc_traceback):
@@ -79,24 +197,92 @@ class PDFConverterApp:
         # Discovered items
         self.discovered_folders = []
         self.discovered_pdfs = []
+        self.active_dupe_window = None
 
-        # Current workspace (smart detect: if current folder has no books but parent does, use parent)
-        cwd = Path.cwd()
-        parent = cwd.parent
-        if cwd != parent and not folder_to_pdf.find_image_folders(cwd, recursive=False) and not folder_to_pdf.find_pdf_files(cwd, recursive=False):
-            if folder_to_pdf.find_image_folders(parent, recursive=False) or folder_to_pdf.find_pdf_files(parent, recursive=False):
+        # Load persistent settings
+        self.settings = self._load_settings()
+        self.dark_mode = bool(self.settings.get("dark_mode", False))
+
+        # Current workspace (smart detect: respect saved setting, or parent if in converter folder)
+        saved_dir = self.settings.get("last_dir", "").strip()
+        if saved_dir and Path(saved_dir).exists() and Path(saved_dir).is_dir():
+            self.current_dir = Path(saved_dir)
+        else:
+            cwd = Path.cwd()
+            parent = cwd.parent
+            if cwd.name.startswith("0. Artbook") and parent.exists():
                 self.current_dir = parent
+            elif cwd != parent and not folder_to_pdf.find_image_folders(cwd, recursive=False) and not folder_to_pdf.find_pdf_files(cwd, recursive=False):
+                if folder_to_pdf.find_image_folders(parent, recursive=False) or folder_to_pdf.find_pdf_files(parent, recursive=False):
+                    self.current_dir = parent
+                else:
+                    self.current_dir = cwd
             else:
                 self.current_dir = cwd
-        else:
-            self.current_dir = cwd
 
         self._setup_styles()
         self._build_ui()
+        self.apply_theme(self.dark_mode)
         self._start_log_consumer()
+
+        # Save settings when window closes
+        self.root.protocol("WM_DELETE_WINDOW", self._on_app_close)
 
         # Initial automatic scan of the current directory
         self.root.after(200, self.scan_books)
+
+    def _load_settings(self) -> dict:
+        """Loads persistent user configuration from settings.json."""
+        s = dict(DEFAULT_SETTINGS)
+        if SETTINGS_PATH.exists():
+            try:
+                with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+                    saved = json.load(f)
+                    if isinstance(saved, dict):
+                        s.update(saved)
+            except Exception:
+                pass
+        return s
+
+    def _save_settings(self):
+        """Saves current GUI selections and configurations to settings.json."""
+        try:
+            self.settings["dark_mode"] = self.dark_mode
+            self.settings["last_dir"] = str(self.current_dir)
+            if hasattr(self, "quality_var"):
+                self.settings["quality"] = self.quality_var.get()
+            if hasattr(self, "dpi_var"):
+                self.settings["dpi"] = self.dpi_var.get()
+            if hasattr(self, "overwrite_var"):
+                self.settings["overwrite"] = self.overwrite_var.get()
+            if hasattr(self, "delete_source_var"):
+                self.settings["delete_source"] = self.delete_source_var.get()
+            if hasattr(self, "delete_orig_pdf_var"):
+                self.settings["delete_orig_pdf"] = self.delete_orig_pdf_var.get()
+            if hasattr(self, "output_same_var"):
+                self.settings["output_same"] = self.output_same_var.get()
+            if hasattr(self, "custom_output_entry"):
+                self.settings["custom_output_dir"] = self.custom_output_entry.get().strip()
+            if hasattr(self, "enable_trans_var"):
+                self.settings["enable_trans"] = self.enable_trans_var.get()
+            if hasattr(self, "trans_mode_var"):
+                self.settings["trans_mode"] = self.trans_mode_var.get()
+            if hasattr(self, "src_lang_cb"):
+                self.settings["src_lang_idx"] = max(0, self.src_lang_cb.current())
+            if hasattr(self, "dest_lang_cb"):
+                self.settings["dest_lang_idx"] = max(0, self.dest_lang_cb.current())
+            if hasattr(self, "engine_var"):
+                self.settings["engine"] = self.engine_var.get()
+
+            with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+                json.dump(self.settings, f, indent=2)
+        except Exception:
+            pass
+
+    def _on_app_close(self):
+        """Disposes resources and saves state before exiting."""
+        self._save_settings()
+        self.root.destroy()
 
     def _setup_styles(self):
         style = ttk.Style()
@@ -105,16 +291,160 @@ class PDFConverterApp:
         except Exception:
             pass
 
-        # Configure color palette and fonts
-        style.configure(".", font=("Segoe UI", 9))
-        style.configure("Header.TLabel", font=("Segoe UI", 12, "bold"))
-        style.configure("SubHeader.TLabel", font=("Segoe UI", 9, "bold"))
-        style.configure("ProgressTitle.TLabel", font=("Segoe UI", 9, "bold"), foreground="#1e40af")
-        style.configure("ProgressText.TLabel", font=("Segoe UI", 9))
-        style.configure("ProgressPercent.TLabel", font=("Segoe UI", 9, "bold"), foreground="#059669")
-        style.configure("Primary.TButton", font=("Segoe UI", 10, "bold"), padding=6)
-        style.configure("Action.TButton", font=("Segoe UI", 9, "bold"), padding=5)
-        style.configure("Danger.TButton", font=("Segoe UI", 9, "bold"), foreground="#b91c1c", padding=5)
+    def apply_theme(self, dark: bool):
+        """Applies complete modern Dark or Light theme palette to all components."""
+        self.dark_mode = dark
+        style = ttk.Style()
+        try:
+            style.theme_use('clam')
+        except Exception:
+            pass
+
+        if dark:
+            bg_root = "#1e1e1e"
+            card_bg = "#252526"
+            elevated_bg = "#2d2d30"
+            border_col = "#3e3e42"
+            text_fg = "#f3f4f6"
+            text_dim = "#94a3b8"
+            accent_blue = "#38bdf8"
+            accent_green = "#34d399"
+            select_bg = "#094771"
+
+            self.root.configure(bg=bg_root)
+            style.configure(".", background=bg_root, foreground=text_fg, font=("Segoe UI", 9))
+            style.configure("TFrame", background=bg_root)
+            style.configure("TLabelframe", background=card_bg, foreground=text_fg, bordercolor=border_col)
+            style.configure("TLabelframe.Label", background=card_bg, foreground=text_fg, font=("Segoe UI", 9, "bold"))
+            style.configure("TLabel", background=card_bg, foreground=text_fg)
+            style.configure("Header.TLabel", background=card_bg, foreground="#ffffff", font=("Segoe UI", 12, "bold"))
+            style.configure("SubHeader.TLabel", background=card_bg, foreground=accent_blue, font=("Segoe UI", 9, "bold"))
+            style.configure("ProgressTitle.TLabel", background=card_bg, foreground=accent_blue, font=("Segoe UI", 9, "bold"))
+            style.configure("ProgressText.TLabel", background=card_bg, foreground=text_fg)
+            style.configure("ProgressPercent.TLabel", background=card_bg, foreground=accent_green, font=("Segoe UI", 9, "bold"))
+
+            # Buttons
+            style.configure("TButton", background=elevated_bg, foreground=text_fg, bordercolor=border_col, padding=5)
+            style.map("TButton", background=[("active", "#3f3f46"), ("pressed", "#094771")])
+            style.configure("Primary.TButton", background="#0284c7", foreground="#ffffff", font=("Segoe UI", 10, "bold"), padding=6)
+            style.map("Primary.TButton", background=[("active", "#0369a1"), ("pressed", "#075985")])
+            style.configure("Action.TButton", background="#334155", foreground="#ffffff", font=("Segoe UI", 9, "bold"), padding=5)
+            style.map("Action.TButton", background=[("active", "#475569"), ("pressed", "#1e293b")])
+            style.configure("Danger.TButton", background="#7f1d1d", foreground="#fecaca", font=("Segoe UI", 9, "bold"), padding=5)
+            style.map("Danger.TButton", background=[("active", "#991b1b")])
+
+            # Notebook & Tabs
+            style.configure("TNotebook", background=bg_root, bordercolor=border_col)
+            style.configure("TNotebook.Tab", background=elevated_bg, foreground=text_dim, padding=[8, 3])
+            style.map("TNotebook.Tab",
+                      background=[("selected", card_bg), ("active", "#3f3f46")],
+                      foreground=[("selected", text_fg), ("active", "#ffffff")])
+
+            # Treeview
+            style.configure("Treeview", background=card_bg, foreground=text_fg, fieldbackground=card_bg, bordercolor=border_col)
+            style.map("Treeview",
+                      background=[("selected", select_bg)],
+                      foreground=[("selected", "#ffffff")])
+            style.configure("Treeview.Heading", background="#333333", foreground="#ffffff", bordercolor=border_col, font=("Segoe UI", 9, "bold"))
+            style.map("Treeview.Heading", background=[("active", "#454545")])
+
+            # Radio & Check
+            style.configure("TRadiobutton", background=card_bg, foreground=text_fg)
+            style.map("TRadiobutton", background=[("active", card_bg)])
+            style.configure("TCheckbutton", background=card_bg, foreground=text_fg)
+            style.map("TCheckbutton", background=[("active", card_bg)])
+
+            # Entry & Combobox
+            style.configure("TEntry", fieldbackground=elevated_bg, foreground=text_fg, insertcolor=text_fg)
+            style.configure("TCombobox", fieldbackground=elevated_bg, foreground=text_fg, background=elevated_bg)
+            style.map("TCombobox", fieldbackground=[("readonly", elevated_bg)], foreground=[("readonly", text_fg)])
+
+            # Progressbar
+            style.configure("TProgressbar", troughcolor=elevated_bg, background=accent_blue)
+
+            # Native Log widget
+            if hasattr(self, "log_text"):
+                self.log_text.configure(bg="#141414", fg="#d4d4d4", insertbackground="#ffffff")
+
+            if hasattr(self, "theme_btn"):
+                self.theme_btn.configure(text="☀️ Light Mode")
+
+        else:
+            bg_root = "#f5f6f8"
+            card_bg = "#f5f6f8"
+            elevated_bg = "#e2e8f0"
+            border_col = "#cbd5e1"
+            text_fg = "#0f172a"
+            select_bg = "#0078d4"
+
+            self.root.configure(bg=bg_root)
+            style.configure(".", background=bg_root, foreground=text_fg, font=("Segoe UI", 9))
+            style.configure("TFrame", background=bg_root)
+            style.configure("TLabelframe", background=card_bg, foreground=text_fg, bordercolor=border_col)
+            style.configure("TLabelframe.Label", background=card_bg, foreground=text_fg, font=("Segoe UI", 9, "bold"))
+            style.configure("TLabel", background=card_bg, foreground=text_fg)
+            style.configure("Header.TLabel", background=card_bg, foreground="#1e293b", font=("Segoe UI", 12, "bold"))
+            style.configure("SubHeader.TLabel", background=card_bg, foreground="#1e40af", font=("Segoe UI", 9, "bold"))
+            style.configure("ProgressTitle.TLabel", background=card_bg, foreground="#1e40af", font=("Segoe UI", 9, "bold"))
+            style.configure("ProgressText.TLabel", background=card_bg, foreground=text_fg)
+            style.configure("ProgressPercent.TLabel", background=card_bg, foreground="#059669", font=("Segoe UI", 9, "bold"))
+
+            # Buttons
+            style.configure("TButton", background="#f1f5f9", foreground=text_fg, bordercolor=border_col, padding=5)
+            style.map("TButton", background=[("active", "#e2e8f0"), ("pressed", "#cbd5e1")])
+            style.configure("Primary.TButton", background="#0078d4", foreground="#ffffff", font=("Segoe UI", 10, "bold"), padding=6)
+            style.map("Primary.TButton", background=[("active", "#106ebe"), ("pressed", "#005a9e")])
+            style.configure("Action.TButton", background="#e2e8f0", foreground="#0f172a", font=("Segoe UI", 9, "bold"), padding=5)
+            style.map("Action.TButton", background=[("active", "#cbd5e1"), ("pressed", "#94a3b8")])
+            style.configure("Danger.TButton", background="#fee2e2", foreground="#b91c1c", font=("Segoe UI", 9, "bold"), padding=5)
+            style.map("Danger.TButton", background=[("active", "#fecaca")])
+
+            # Notebook & Tabs
+            style.configure("TNotebook", background=bg_root, bordercolor=border_col)
+            style.configure("TNotebook.Tab", background="#e2e8f0", foreground="#64748b", padding=[8, 3])
+            style.map("TNotebook.Tab",
+                      background=[("selected", "#ffffff"), ("active", "#f1f5f9")],
+                      foreground=[("selected", text_fg), ("active", "#000000")])
+
+            # Treeview
+            style.configure("Treeview", background="#ffffff", foreground="#000000", fieldbackground="#ffffff", bordercolor=border_col)
+            style.map("Treeview",
+                      background=[("selected", select_bg)],
+                      foreground=[("selected", "#ffffff")])
+            style.configure("Treeview.Heading", background="#e2e8f0", foreground="#0f172a", bordercolor=border_col, font=("Segoe UI", 9, "bold"))
+            style.map("Treeview.Heading", background=[("active", "#cbd5e1")])
+
+            # Radio & Check
+            style.configure("TRadiobutton", background=card_bg, foreground=text_fg)
+            style.map("TRadiobutton", background=[("active", card_bg)])
+            style.configure("TCheckbutton", background=card_bg, foreground=text_fg)
+            style.map("TCheckbutton", background=[("active", card_bg)])
+
+            # Entry & Combobox
+            style.configure("TEntry", fieldbackground="#ffffff", foreground="#000000", insertcolor="#000000")
+            style.configure("TCombobox", fieldbackground="#ffffff", foreground="#000000", background="#ffffff")
+            style.map("TCombobox", fieldbackground=[("readonly", "#ffffff")], foreground=[("readonly", "#000000")])
+
+            # Progressbar
+            style.configure("TProgressbar", troughcolor="#e2e8f0", background="#0078d4")
+
+            # Native Log widget
+            if hasattr(self, "log_text"):
+                self.log_text.configure(bg="#1e1e1e", fg="#d4d4d4", insertbackground="#ffffff")
+
+            if hasattr(self, "theme_btn"):
+                self.theme_btn.configure(text="🌙 Dark Mode")
+
+        # Synchronize active Duplicate Manager modal if open
+        if self.active_dupe_window and hasattr(self.active_dupe_window, "top") and self.active_dupe_window.top.winfo_exists():
+            self.active_dupe_window.apply_theme(dark)
+
+    def toggle_theme(self):
+        """Switches between Dark Mode and Light Mode with immediate UI update and persistence."""
+        new_theme = not self.dark_mode
+        self.apply_theme(new_theme)
+        self._save_settings()
+        self.log(f"Theme switched to {'Dark Mode 🌙' if new_theme else 'Light Mode ☀️'}.")
 
     def _build_ui(self):
         # Main layout container
@@ -122,7 +452,7 @@ class PDFConverterApp:
         main_frame.pack(fill=tk.BOTH, expand=True)
 
         # ==========================================
-        # 1. TOP BAR: Directory Selector & Scan
+        # 1. TOP BAR: Directory Selector, Scan, Duplicates & Theme
         # ==========================================
         top_frame = ttk.LabelFrame(main_frame, text=" Workspace Directory ", padding="10")
         top_frame.pack(fill=tk.X, pady=(0, 10))
@@ -137,6 +467,17 @@ class PDFConverterApp:
 
         scan_btn = ttk.Button(top_frame, text="🔍 Scan for Books & PDFs", style="Action.TButton", command=self.scan_books)
         scan_btn.pack(side=tk.LEFT, padx=(5, 0))
+
+        dupe_btn = ttk.Button(top_frame, text="🧹 Find & Delete Duplicates...", style="Action.TButton", command=self.open_duplicate_manager)
+        dupe_btn.pack(side=tk.LEFT, padx=(6, 0))
+
+        self.theme_btn = ttk.Button(
+            top_frame,
+            text="☀️ Light Mode" if self.dark_mode else "🌙 Dark Mode",
+            style="Action.TButton",
+            command=self.toggle_theme
+        )
+        self.theme_btn.pack(side=tk.RIGHT, padx=(6, 0))
 
         # ==========================================
         # 2. MIDDLE SPLIT: Dual-Tab Items List & Settings
@@ -169,11 +510,15 @@ class PDFConverterApp:
         self.folder_tree.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         tree_scroll_f.pack(side=tk.RIGHT, fill=tk.Y, before=self.folder_tree)
 
+        # Configure sortable columns (Clicking column header organizes by Status, Name, or Content)
+        setup_treeview_sorting(self.folder_tree, {"name": "str", "images": "num", "status": "status"})
+
         folder_btn_bar = ttk.Frame(folder_tab)
         folder_btn_bar.pack(fill=tk.X, pady=(6, 0))
 
         ttk.Button(folder_btn_bar, text="Select All", command=lambda: self.folder_tree.selection_set(self.folder_tree.get_children())).pack(side=tk.LEFT, padx=2)
         ttk.Button(folder_btn_bar, text="Deselect All", command=lambda: self.folder_tree.selection_remove(self.folder_tree.get_children())).pack(side=tk.LEFT, padx=2)
+        ttk.Button(folder_btn_bar, text="🗑 Delete Selected...", command=self.delete_selected_folders).pack(side=tk.LEFT, padx=4)
 
         self.folder_count_lbl = ttk.Label(folder_btn_bar, text="0 folders found", font=("Segoe UI", 9, "italic"))
         self.folder_count_lbl.pack(side=tk.RIGHT, padx=5)
@@ -199,12 +544,16 @@ class PDFConverterApp:
         self.pdf_tree.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         tree_scroll_p.pack(side=tk.RIGHT, fill=tk.Y, before=self.pdf_tree)
 
+        # Configure sortable columns (Clicking column header organizes by Status, Name, or Pages)
+        setup_treeview_sorting(self.pdf_tree, {"name": "str", "pages": "num", "status": "status"})
+
         pdf_btn_bar = ttk.Frame(pdf_tab_view)
         pdf_btn_bar.pack(fill=tk.X, pady=(6, 0))
 
         ttk.Button(pdf_btn_bar, text="Select All", command=lambda: self.pdf_tree.selection_set(self.pdf_tree.get_children())).pack(side=tk.LEFT, padx=2)
         ttk.Button(pdf_btn_bar, text="Deselect All", command=lambda: self.pdf_tree.selection_remove(self.pdf_tree.get_children())).pack(side=tk.LEFT, padx=2)
-        ttk.Button(pdf_btn_bar, text="➕ Add PDF File(s)...", style="Action.TButton", command=self.add_custom_pdfs).pack(side=tk.LEFT, padx=6)
+        ttk.Button(pdf_btn_bar, text="🗑 Delete Selected...", command=self.delete_selected_pdfs).pack(side=tk.LEFT, padx=4)
+        ttk.Button(pdf_btn_bar, text="➕ Add PDF File(s)...", style="Action.TButton", command=self.add_custom_pdfs).pack(side=tk.LEFT, padx=4)
 
         self.pdf_count_lbl = ttk.Label(pdf_btn_bar, text="0 PDFs found", font=("Segoe UI", 9, "italic"))
         self.pdf_count_lbl.pack(side=tk.RIGHT, padx=5)
@@ -220,7 +569,7 @@ class PDFConverterApp:
         settings_notebook.add(pdf_tab, text="  PDF & Output Settings  ")
 
         ttk.Label(pdf_tab, text="Quality Preset:", style="SubHeader.TLabel").pack(anchor=tk.W, pady=(0, 4))
-        self.quality_var = tk.IntVar(value=100)
+        self.quality_var = tk.IntVar(value=self.settings.get("quality", 100))
         q_frame = ttk.Frame(pdf_tab)
         q_frame.pack(fill=tk.X, pady=(0, 6))
         ttk.Radiobutton(q_frame, text="100% Maximum Clarity (Lossless)", variable=self.quality_var, value=100).pack(anchor=tk.W)
@@ -228,42 +577,55 @@ class PDFConverterApp:
         ttk.Radiobutton(q_frame, text="85% Standard", variable=self.quality_var, value=85).pack(anchor=tk.W)
 
         ttk.Label(pdf_tab, text="PDF Translation Resolution (DPI):", style="SubHeader.TLabel").pack(anchor=tk.W, pady=(4, 2))
-        self.dpi_var = tk.IntVar(value=200)
+        self.dpi_var = tk.IntVar(value=self.settings.get("dpi", 200))
         dpi_frame = ttk.Frame(pdf_tab)
         dpi_frame.pack(fill=tk.X, pady=(0, 6))
         ttk.Radiobutton(dpi_frame, text="200 DPI (Recommended - Crisp & Fast)", variable=self.dpi_var, value=200).pack(anchor=tk.W)
         ttk.Radiobutton(dpi_frame, text="300 DPI (Ultra Sharp - High Detail Scans)", variable=self.dpi_var, value=300).pack(anchor=tk.W)
         ttk.Radiobutton(dpi_frame, text="150 DPI (Fast / Compact File Size)", variable=self.dpi_var, value=150).pack(anchor=tk.W)
 
-        self.overwrite_var = tk.BooleanVar(value=False)
+        self.overwrite_var = tk.BooleanVar(value=self.settings.get("overwrite", False))
         ttk.Checkbutton(pdf_tab, text="Overwrite existing output files", variable=self.overwrite_var).pack(anchor=tk.W, pady=(0, 4))
 
-        self.delete_source_var = tk.BooleanVar(value=False)
+        self.delete_source_var = tk.BooleanVar(value=self.settings.get("delete_source", False))
         self.delete_source_cb = ttk.Checkbutton(
             pdf_tab,
             text="🗑 Delete image folder after verified PDF creation (Dangerous)",
             variable=self.delete_source_var,
             command=self._on_toggle_delete_source
         )
-        self.delete_source_cb.pack(anchor=tk.W, pady=(0, 6))
+        self.delete_source_cb.pack(anchor=tk.W, pady=(0, 2))
+
+        self.delete_orig_pdf_var = tk.BooleanVar(value=self.settings.get("delete_orig_pdf", False))
+        self.delete_orig_pdf_cb = ttk.Checkbutton(
+            pdf_tab,
+            text="🗑 Delete original PDF after verified 300 DPI creation (To Recycle Bin)",
+            variable=self.delete_orig_pdf_var,
+            command=self._on_toggle_delete_orig_pdf
+        )
+        self.delete_orig_pdf_cb.pack(anchor=tk.W, pady=(0, 6))
 
         ttk.Label(pdf_tab, text="Output Directory:", style="SubHeader.TLabel").pack(anchor=tk.W, pady=(4, 4))
-        self.output_same_var = tk.BooleanVar(value=True)
+        self.output_same_var = tk.BooleanVar(value=self.settings.get("output_same", True))
         ttk.Radiobutton(pdf_tab, text="Save alongside source book (Default)", variable=self.output_same_var, value=True, command=self._toggle_output_entry).pack(anchor=tk.W)
         ttk.Radiobutton(pdf_tab, text="Custom output directory:", variable=self.output_same_var, value=False, command=self._toggle_output_entry).pack(anchor=tk.W)
 
         out_box = ttk.Frame(pdf_tab)
         out_box.pack(fill=tk.X, pady=(4, 0))
-        self.custom_output_entry = ttk.Entry(out_box, state=tk.DISABLED)
+        self.custom_output_entry = ttk.Entry(out_box)
+        saved_custom_out = self.settings.get("custom_output_dir", "")
+        if saved_custom_out:
+            self.custom_output_entry.insert(0, saved_custom_out)
+        self.custom_output_btn = ttk.Button(out_box, text="...", width=3, command=self.browse_output_directory)
         self.custom_output_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
-        self.custom_output_btn = ttk.Button(out_box, text="...", width=3, state=tk.DISABLED, command=self.browse_output_directory)
         self.custom_output_btn.pack(side=tk.LEFT)
+        self._toggle_output_entry()
 
         # Tab 2: Translation Options (Optional)
         self.trans_tab = ttk.Frame(settings_notebook, padding="10")
         settings_notebook.add(self.trans_tab, text="  Translator Settings  ")
 
-        self.enable_trans_var = tk.BooleanVar(value=False)
+        self.enable_trans_var = tk.BooleanVar(value=self.settings.get("enable_trans", False))
         self.trans_check = ttk.Checkbutton(
             self.trans_tab,
             text="Enable Japanese Translation for Folder Conversion",
@@ -275,7 +637,7 @@ class PDFConverterApp:
 
         # Output Mode Frame
         ttk.Label(self.trans_tab, text="Translation Output Mode:", style="SubHeader.TLabel").pack(anchor=tk.W, pady=(4, 2))
-        self.trans_mode_var = tk.StringVar(value="replace")
+        self.trans_mode_var = tk.StringVar(value=self.settings.get("trans_mode", "replace"))
         self.r_replace = ttk.Radiobutton(
             self.trans_tab,
             text="In-Place Scanlation (Typeset into speech bubbles)",
@@ -302,20 +664,31 @@ class PDFConverterApp:
         lang_frame.pack(fill=tk.X, pady=(6, 6))
         ttk.Label(lang_frame, text="Source:").grid(row=0, column=0, sticky=tk.W, pady=2)
         self.src_lang_cb = ttk.Combobox(lang_frame, values=["Japanese (ja)", "Korean (ko)", "Chinese (zh)"], width=15)
-        self.src_lang_cb.current(0)
+        saved_src_idx = min(len(self.src_lang_cb["values"]) - 1, max(0, self.settings.get("src_lang_idx", 0)))
+        self.src_lang_cb.current(saved_src_idx)
         self.src_lang_cb.grid(row=0, column=1, padx=5, pady=2)
 
         ttk.Label(lang_frame, text="Target:").grid(row=1, column=0, sticky=tk.W, pady=2)
         self.dest_lang_cb = ttk.Combobox(lang_frame, values=["English (en)", "Spanish (es)", "French (fr)", "German (de)"], width=15)
-        self.dest_lang_cb.current(0)
+        saved_dest_idx = min(len(self.dest_lang_cb["values"]) - 1, max(0, self.settings.get("dest_lang_idx", 0)))
+        self.dest_lang_cb.current(saved_dest_idx)
         self.dest_lang_cb.grid(row=1, column=1, padx=5, pady=2)
 
         ttk.Label(self.trans_tab, text="Translation Engine:", style="SubHeader.TLabel").pack(anchor=tk.W, pady=(4, 2))
-        self.engine_var = tk.StringVar(value="auto")
+        self.engine_var = tk.StringVar(value=self.settings.get("engine", "auto"))
         self.r_eng_auto = ttk.Radiobutton(self.trans_tab, text="Auto (OCR + Free Google Translate)", variable=self.engine_var, value="auto")
         self.r_eng_auto.pack(anchor=tk.W)
         self.r_eng_ollama = ttk.Radiobutton(self.trans_tab, text="Ollama Local Vision AI (llama3.2-vision)", variable=self.engine_var, value="ollama")
         self.r_eng_ollama.pack(anchor=tk.W)
+
+        # Wire variable traces to persist settings automatically on change
+        for v in (self.quality_var, self.dpi_var, self.overwrite_var, self.delete_source_var,
+                  self.delete_orig_pdf_var, self.output_same_var, self.enable_trans_var,
+                  self.trans_mode_var, self.engine_var):
+            v.trace_add("write", lambda *args: self._save_settings())
+
+        self.src_lang_cb.bind("<<ComboboxSelected>>", lambda e: self._save_settings())
+        self.dest_lang_cb.bind("<<ComboboxSelected>>", lambda e: self._save_settings())
 
         self.trans_status_lbl = ttk.Label(
             self.trans_tab,
@@ -391,6 +764,9 @@ class PDFConverterApp:
         open_folder_btn = ttk.Button(action_bar, text="📂 Open Output Folder", style="Action.TButton", command=self.open_output_folder)
         open_folder_btn.pack(side=tk.LEFT, padx=4)
 
+        dupe_action_btn = ttk.Button(action_bar, text="🧹 Manage Duplicates", style="Action.TButton", command=self.open_duplicate_manager)
+        dupe_action_btn.pack(side=tk.LEFT, padx=4)
+
         # ==========================================
         # 5. BOTTOM LOG WINDOW
         # ==========================================
@@ -410,12 +786,28 @@ class PDFConverterApp:
         if self.delete_source_var.get():
             confirm = messagebox.askyesno(
                 "Confirm Opt-In Source Deletion",
-                "CAUTION: If enabled, raw scan folders will be permanently deleted once their PDF has been successfully compiled and verified.\n\n"
+                "CAUTION: If enabled, raw scan folders will be deleted once their PDF has been successfully compiled and verified.\n\n"
                 "Are you sure you want to enable automatic source folder deletion?",
                 default="no"
             )
             if not confirm:
                 self.delete_source_var.set(False)
+
+    def _on_toggle_delete_orig_pdf(self):
+        if self.delete_orig_pdf_var.get():
+            confirm = messagebox.askyesno(
+                "Confirm Original PDF Deletion Setting",
+                "CAUTION: If enabled, original lower-resolution PDFs will be safely moved to the Windows Recycle Bin "
+                "once their high-resolution 300 DPI PDF has been compiled and verified.\n\n"
+                "Are you sure you want to enable original PDF deletion?",
+                default="no"
+            )
+            if not confirm:
+                self.delete_orig_pdf_var.set(False)
+            else:
+                self.log("⚠️ Original PDF deletion enabled: Lower-res PDFs will be moved to Recycle Bin after 300 DPI creation.")
+        else:
+            self.log("Original PDF deletion disabled.")
 
     def cancel_processing(self):
         if self.is_processing and not self.cancel_event.is_set():
@@ -524,6 +916,7 @@ class PDFConverterApp:
             self.current_dir = Path(selected)
             self.dir_entry.delete(0, tk.END)
             self.dir_entry.insert(0, str(self.current_dir))
+            self._save_settings()
             self.scan_books()
 
     def browse_output_directory(self):
@@ -531,6 +924,7 @@ class PDFConverterApp:
         if selected:
             self.custom_output_entry.delete(0, tk.END)
             self.custom_output_entry.insert(0, selected)
+            self._save_settings()
 
     def add_custom_pdfs(self):
         """Allows user to select PDF files from anywhere on disk to add to the PDF list."""
@@ -712,129 +1106,131 @@ class PDFConverterApp:
         cancelled = False
         self.log(f"Starting conversion for {total} selected book item(s)...")
 
-        for idx, item in enumerate(items, 1):
-            if self.cancel_event.is_set():
-                cancelled = True
-                self.log(f"Batch cancelled by user. Stopped at item {idx}/{total}.")
-                break
+        try:
+            for idx, item in enumerate(items, 1):
+                if self.cancel_event.is_set():
+                    cancelled = True
+                    self.log(f"Batch cancelled by user. Stopped at item {idx}/{total}.")
+                    break
 
-            item_name = item.name
-            is_archive = item.is_file() and item.suffix.lower() in folder_to_pdf.ARCHIVE_EXTENSIONS
-            label_type = "Comic Archive" if is_archive else "Folder"
-            self.log(f"[{idx}/{total}] Processing {label_type}: '{item_name}'...")
-            self.update_overall_progress(idx - 1, total, f"Item {idx} of {total}: '{item_name}'")
+                item_name = item.name
+                is_archive = item.is_file() and item.suffix.lower() in folder_to_pdf.ARCHIVE_EXTENSIONS
+                label_type = "Comic Archive" if is_archive else "Folder"
+                self.log(f"[{idx}/{total}] Processing {label_type}: '{item_name}'...")
+                self.update_overall_progress(idx - 1, total, f"Item {idx} of {total}: '{item_name}'")
 
-            def on_page_progress(cur, tot, msg):
-                disp_msg = f"'{item_name}' - {msg}"
-                self.update_current_progress(cur, tot, disp_msg)
+                def on_page_progress(cur, tot, msg):
+                    disp_msg = f"'{item_name}' - {msg}"
+                    self.update_current_progress(cur, tot, disp_msg)
 
-            # 1. Convert to PDF (either archive or folder)
-            if is_archive:
-                pdf_path = folder_to_pdf.convert_cbr_to_pdf(
-                    item,
-                    output_dir=custom_out,
-                    overwrite=overwrite,
-                    quality=quality,
-                    page_callback=on_page_progress,
-                    cancel_event=self.cancel_event,
-                    delete_source=delete_source
-                )
-            else:
-                pdf_path = folder_to_pdf.convert_folder_to_pdf(
-                    item,
-                    output_dir=custom_out,
-                    overwrite=overwrite,
-                    quality=quality,
-                    page_callback=on_page_progress,
-                    cancel_event=self.cancel_event,
-                    delete_source=delete_source
-                )
+                # 1. Convert to PDF (either archive or folder)
+                if is_archive:
+                    pdf_path = folder_to_pdf.convert_cbr_to_pdf(
+                        item,
+                        output_dir=custom_out,
+                        overwrite=overwrite,
+                        quality=quality,
+                        page_callback=on_page_progress,
+                        cancel_event=self.cancel_event,
+                        delete_source=delete_source
+                    )
+                else:
+                    pdf_path = folder_to_pdf.convert_folder_to_pdf(
+                        item,
+                        output_dir=custom_out,
+                        overwrite=overwrite,
+                        quality=quality,
+                        page_callback=on_page_progress,
+                        cancel_event=self.cancel_event,
+                        delete_source=delete_source
+                    )
 
-            if self.cancel_event.is_set():
-                cancelled = True
-                self.log(f"Conversion of '{item_name}' aborted by user.")
-                break
+                if self.cancel_event.is_set():
+                    cancelled = True
+                    self.log(f"Conversion of '{item_name}' aborted by user.")
+                    break
 
-            if pdf_path:
-                success_count += 1
-                status_text = "Converted (Source Deleted) ✓" if (delete_source and not item.exists()) else "Converted ✓"
-                self.root.after(0, lambda it=item, st=status_text: self.folder_tree.set(str(it), "status", st))
+                if pdf_path:
+                    success_count += 1
+                    status_text = "Converted (Source Deleted) ✓" if (delete_source and not item.exists()) else "Converted ✓"
+                    self.root.after(0, lambda it=item, st=status_text: self.folder_tree.set(str(it), "status", st))
 
-                # 2. Optional Translation step (for image folders)
-                if enable_trans and not is_archive:
-                    folder_name = item.name
-                    self.log(f"    🌐 Running translation for '{folder_name}' ({src_code} -> {dest_code}, mode: {trans_mode})...")
+                    # 2. Optional Translation step (for image folders)
+                    if enable_trans and not is_archive:
+                        folder_name = item.name
+                        self.log(f"    🌐 Running translation for '{folder_name}' ({src_code} -> {dest_code}, mode: {trans_mode})...")
 
-                    if trans_mode in ("replace", "both"):
-                        self.log(f"       Inpainting & typesetting translated pages for '{folder_name}'...")
-                        t_pdf, page_data = folder_to_pdf.create_translated_pdf(
-                            item,
-                            output_dir=custom_out,
-                            overwrite=overwrite,
-                            quality=quality,
-                            src_lang=src_code,
-                            dest_lang=dest_code,
-                            engine=engine,
-                            page_callback=on_page_progress,
-                            cancel_event=self.cancel_event
-                        )
-                        if self.cancel_event.is_set():
-                            cancelled = True
-                            break
-
-                        if t_pdf:
-                            self.log(f"    ✓ Translated PDF created: {t_pdf.name}")
-
-                        if trans_mode == "both" and page_data:
-                            guide_dir = custom_out if custom_out else item.parent
-                            md_path, txt_path = translator.save_translation_guide(folder_name, page_data, guide_dir)
-                            self.log(f"    ✓ Translation companion guide saved: {md_path.name}")
-
-                    elif trans_mode == "guide":
-                        image_files = folder_to_pdf.get_image_files_in_folder(item)
-                        total_pages = len(image_files)
-                        page_translations = []
-
-                        for p_idx, img_path in enumerate(image_files, 1):
+                        if trans_mode in ("replace", "both"):
+                            self.log(f"       Inpainting & typesetting translated pages for '{folder_name}'...")
+                            t_pdf, page_data = folder_to_pdf.create_translated_pdf(
+                                item,
+                                output_dir=custom_out,
+                                overwrite=overwrite,
+                                quality=quality,
+                                src_lang=src_code,
+                                dest_lang=dest_code,
+                                engine=engine,
+                                page_callback=on_page_progress,
+                                cancel_event=self.cancel_event
+                            )
                             if self.cancel_event.is_set():
                                 cancelled = True
                                 break
-                            self.update_current_progress(
-                                p_idx,
-                                total_pages,
-                                f"Translating Page {p_idx}/{total_pages}: {img_path.name}"
-                            )
-                            trans_data = translator.translate_page(
-                                img_path,
-                                src_lang=src_code,
-                                dest_lang=dest_code,
-                                engine=engine
-                            )
-                            page_translations.append(trans_data)
 
-                        if cancelled or self.cancel_event.is_set():
-                            cancelled = True
-                            break
+                            if t_pdf:
+                                self.log(f"    ✓ Translated PDF created: {t_pdf.name}")
 
-                        guide_dir = custom_out if custom_out else item.parent
-                        md_path, txt_path = translator.save_translation_guide(folder_name, page_translations, guide_dir)
-                        self.log(f"    ✓ Translation companion guide saved: {md_path.name}")
+                            if trans_mode == "both" and page_data:
+                                guide_dir = custom_out if custom_out else item.parent
+                                md_path, txt_path = translator.save_translation_guide(folder_name, page_data, guide_dir)
+                                self.log(f"    ✓ Translation companion guide saved: {md_path.name}")
 
+                        elif trans_mode == "guide":
+                            image_files = folder_to_pdf.get_image_files_in_folder(item)
+                            total_pages = len(image_files)
+                            page_translations = []
+
+                            for p_idx, img_path in enumerate(image_files, 1):
+                                if self.cancel_event.is_set():
+                                    cancelled = True
+                                    break
+                                self.update_current_progress(
+                                    p_idx,
+                                    total_pages,
+                                    f"Translating Page {p_idx}/{total_pages}: {img_path.name}"
+                                )
+                                trans_data = translator.translate_page(
+                                    img_path,
+                                    src_lang=src_code,
+                                    dest_lang=dest_code,
+                                    engine=engine
+                                )
+                                page_translations.append(trans_data)
+
+                            if cancelled or self.cancel_event.is_set():
+                                cancelled = True
+                                break
+
+                            guide_dir = custom_out if custom_out else item.parent
+                            md_path, txt_path = translator.save_translation_guide(folder_name, page_translations, guide_dir)
+                            self.log(f"    ✓ Translation companion guide saved: {md_path.name}")
+
+                else:
+                    self.root.after(0, lambda it=item: self.folder_tree.set(str(it), "status", "Skipped / Error"))
+
+                self.update_overall_progress(idx, total, f"{idx} / {total} items completed")
+
+        finally:
+            if cancelled or self.cancel_event.is_set():
+                self.update_current_progress(0, 1, "Cancelled.")
+                self.update_overall_progress(0, total, "Operation cancelled by user.")
+                self.log(f"Operation cancelled by user. Finished {success_count}/{total} book(s) before stopping.")
+                self.root.after(0, lambda: self._on_processing_complete(cancelled=True))
             else:
-                self.root.after(0, lambda it=item: self.folder_tree.set(str(it), "status", "Skipped / Error"))
-
-            self.update_overall_progress(idx, total, f"{idx} / {total} items completed")
-
-        if cancelled or self.cancel_event.is_set():
-            self.update_current_progress(0, 1, "Cancelled.")
-            self.update_overall_progress(0, total, "Operation cancelled by user.")
-            self.log(f"Operation cancelled by user. Finished {success_count}/{total} book(s) before stopping.")
-            self.root.after(0, lambda: self._on_processing_complete(cancelled=True))
-        else:
-            self.update_current_progress(100, 100, "All operations finished.")
-            self.update_overall_progress(total, total, f"Finished! {success_count}/{total} books created.")
-            self.log(f"Done! Successfully processed {success_count}/{total} book item(s).")
-            self.root.after(0, lambda: self._on_processing_complete(cancelled=False))
+                self.update_current_progress(100, 100, "All operations finished.")
+                self.update_overall_progress(total, total, f"Finished! {success_count}/{total} books created.")
+                self.log(f"Done! Successfully processed {success_count}/{total} book item(s).")
+                self.root.after(0, lambda: self._on_processing_complete(cancelled=False))
 
     def _start_pdf_translation(self):
         selected_ids = self.pdf_tree.selection()
@@ -906,67 +1302,69 @@ class PDFConverterApp:
         cancelled = False
         self.log(f"Starting direct translation for {total} selected PDF file(s)...")
 
-        for idx, pdf_p in enumerate(pdfs, 1):
-            if self.cancel_event.is_set():
-                cancelled = True
-                self.log(f"PDF translation batch cancelled by user. Stopped at PDF {idx}/{total}.")
-                break
-
-            pdf_name = pdf_p.name
-            self.log(f"[{idx}/{total}] Translating PDF: '{pdf_name}' (mode: {trans_mode}, {dpi} DPI)...")
-            self.update_overall_progress(idx - 1, total, f"PDF {idx} of {total}: '{pdf_name}'")
-
-            def on_page_progress(cur, tot, msg):
-                disp_msg = f"'{pdf_name}' - {msg}"
-                self.update_current_progress(cur, tot, disp_msg)
-
-            try:
-                out_pdf, guide_data = translator.translate_pdf_file(
-                    pdf_p,
-                    output_dir=custom_out,
-                    overwrite=overwrite,
-                    quality=quality,
-                    mode=trans_mode,
-                    src_lang=src_code,
-                    dest_lang=dest_code,
-                    engine=engine,
-                    dpi=dpi,
-                    page_callback=on_page_progress,
-                    cancel_event=self.cancel_event
-                )
-
+        try:
+            for idx, pdf_p in enumerate(pdfs, 1):
                 if self.cancel_event.is_set():
                     cancelled = True
+                    self.log(f"PDF translation batch cancelled by user. Stopped at PDF {idx}/{total}.")
                     break
 
-                if out_pdf or (trans_mode == "guide" and guide_data):
-                    success_count += 1
-                    self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", "Translated ✓"))
-                    if out_pdf:
-                        size_str = folder_to_pdf.format_size(out_pdf.stat().st_size)
-                        self.log(f"    ✓ Translated PDF saved: '{out_pdf.name}' ({size_str})")
-                    if trans_mode in ("guide", "both"):
-                        self.log(f"    ✓ Translation companion guide saved for '{pdf_name}'")
-                else:
-                    self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", "Skipped"))
-                    self.log(f"    [-] Skipped '{pdf_name}' (already exists or no pages)")
+                pdf_name = pdf_p.name
+                self.log(f"[{idx}/{total}] Translating PDF: '{pdf_name}' (mode: {trans_mode}, {dpi} DPI)...")
+                self.update_overall_progress(idx - 1, total, f"PDF {idx} of {total}: '{pdf_name}'")
 
-            except Exception as e:
-                self.log(f"    [!] Error translating '{pdf_name}': {e}")
-                self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", "Error"))
+                def on_page_progress(cur, tot, msg):
+                    disp_msg = f"'{pdf_name}' - {msg}"
+                    self.update_current_progress(cur, tot, disp_msg)
 
-            self.update_overall_progress(idx, total, f"{idx} / {total} PDFs completed")
+                try:
+                    out_pdf, guide_data = translator.translate_pdf_file(
+                        pdf_p,
+                        output_dir=custom_out,
+                        overwrite=overwrite,
+                        quality=quality,
+                        mode=trans_mode,
+                        src_lang=src_code,
+                        dest_lang=dest_code,
+                        engine=engine,
+                        dpi=dpi,
+                        page_callback=on_page_progress,
+                        cancel_event=self.cancel_event
+                    )
 
-        if cancelled or self.cancel_event.is_set():
-            self.update_current_progress(0, 1, "Cancelled.")
-            self.update_overall_progress(0, total, "Translation cancelled by user.")
-            self.log(f"Translation cancelled by user. Finished {success_count}/{total} PDF(s) before stopping.")
-            self.root.after(0, lambda: self._on_processing_complete(cancelled=True))
-        else:
-            self.update_current_progress(100, 100, "All PDF operations finished.")
-            self.update_overall_progress(total, total, f"Finished! {success_count}/{total} PDF(s) translated.")
-            self.log(f"Done! Successfully processed {success_count}/{total} PDF file(s).")
-            self.root.after(0, lambda: self._on_processing_complete(cancelled=False))
+                    if self.cancel_event.is_set():
+                        cancelled = True
+                        break
+
+                    if out_pdf or (trans_mode == "guide" and guide_data):
+                        success_count += 1
+                        self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", "Translated ✓"))
+                        if out_pdf:
+                            size_str = folder_to_pdf.format_size(out_pdf.stat().st_size)
+                            self.log(f"    ✓ Translated PDF saved: '{out_pdf.name}' ({size_str})")
+                        if trans_mode in ("guide", "both"):
+                            self.log(f"    ✓ Translation companion guide saved for '{pdf_name}'")
+                    else:
+                        self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", "Skipped"))
+                        self.log(f"    [-] Skipped '{pdf_name}' (already exists or no pages)")
+
+                except Exception as e:
+                    self.log(f"    [!] Error translating '{pdf_name}': {e}")
+                    self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", "Error"))
+
+                self.update_overall_progress(idx, total, f"{idx} / {total} PDFs completed")
+
+        finally:
+            if cancelled or self.cancel_event.is_set():
+                self.update_current_progress(0, 1, "Cancelled.")
+                self.update_overall_progress(0, total, "Translation cancelled by user.")
+                self.log(f"Translation cancelled by user. Finished {success_count}/{total} PDF(s) before stopping.")
+                self.root.after(0, lambda: self._on_processing_complete(cancelled=True))
+            else:
+                self.update_current_progress(100, 100, "All PDF operations finished.")
+                self.update_overall_progress(total, total, f"Finished! {success_count}/{total} PDF(s) translated.")
+                self.log(f"Done! Successfully processed {success_count}/{total} PDF file(s).")
+                self.root.after(0, lambda: self._on_processing_complete(cancelled=False))
 
     def start_pdf_high_dpi_rerender(self):
         """Converts selected existing PDFs into crisp 300 DPI high-resolution PDFs."""
@@ -1050,68 +1448,99 @@ class PDFConverterApp:
         self.update_current_progress(0, 1, f"Initializing {target_dpi} DPI conversion...")
         self.update_overall_progress(0, len(pdfs_to_process), f"0 / {len(pdfs_to_process)} PDFs completed")
 
+        delete_orig = self.delete_orig_pdf_var.get()
         thread = threading.Thread(
             target=self._pdf_high_dpi_worker_process,
-            args=(pdfs_to_process, custom_out, overwrite, quality, target_dpi),
+            args=(pdfs_to_process, custom_out, overwrite, quality, target_dpi, delete_orig),
             daemon=True
         )
         thread.start()
 
-    def _pdf_high_dpi_worker_process(self, pdfs, custom_out, overwrite, quality, target_dpi):
+    def _pdf_high_dpi_worker_process(self, pdfs, custom_out, overwrite, quality, target_dpi, delete_orig=False):
         total = len(pdfs)
         success_count = 0
         cancelled = False
         self.log(f"Starting high-resolution {target_dpi} DPI conversion for {total} PDF(s)...")
 
-        for idx, pdf_p in enumerate(pdfs, 1):
-            if self.cancel_event.is_set():
-                cancelled = True
-                self.log(f"Re-rendering cancelled by user. Stopped at PDF {idx}/{total}.")
-                break
+        try:
+            for idx, pdf_p in enumerate(pdfs, 1):
+                if self.cancel_event.is_set():
+                    cancelled = True
+                    self.log(f"Re-rendering cancelled by user. Stopped at PDF {idx}/{total}.")
+                    break
 
-            pdf_name = pdf_p.name
-            self.log(f"[{idx}/{total}] Re-rendering '{pdf_name}' at {target_dpi} DPI...")
-            self.update_overall_progress(idx - 1, total, f"PDF {idx} of {total}: '{pdf_name}'")
+                pdf_name = pdf_p.name
+                self.log(f"[{idx}/{total}] Re-rendering '{pdf_name}' at {target_dpi} DPI...")
+                self.update_overall_progress(idx - 1, total, f"PDF {idx} of {total}: '{pdf_name}'")
 
-            def on_page_progress(cur, tot, msg):
-                disp_msg = f"'{pdf_name}' - {msg}"
-                self.update_current_progress(cur, tot, disp_msg)
+                # Pre-check if not overwrite
+                if not overwrite:
+                    out_dir = Path(custom_out).resolve() if custom_out else pdf_p.parent
+                    out_pdf_path = out_dir / f"{pdf_p.stem} [{target_dpi} DPI].pdf"
+                    if out_pdf_path.exists():
+                        success_count += 1
+                        self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", f"{target_dpi} DPI (Exists) ✓"))
+                        self.log(f"    [-] Skipped '{pdf_name}': High-res PDF already exists ('{out_pdf_path.name}')")
+                        self.update_overall_progress(idx, total, f"{idx} / {total} PDFs completed")
+                        continue
 
-            out_pdf = folder_to_pdf.convert_pdf_to_high_dpi(
-                pdf_p,
-                output_dir=custom_out,
-                target_dpi=target_dpi,
-                quality=quality,
-                overwrite=overwrite,
-                page_callback=on_page_progress,
-                cancel_event=self.cancel_event
-            )
+                    already_300, reason = folder_to_pdf.is_pdf_already_300_dpi(pdf_p, threshold_dpi=target_dpi - 5)
+                    if already_300:
+                        success_count += 1
+                        self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", f"Already {target_dpi} DPI ✓"))
+                        self.log(f"    [-] Skipped '{pdf_name}': Already {target_dpi} DPI ({reason})")
+                        self.update_overall_progress(idx, total, f"{idx} / {total} PDFs completed")
+                        continue
 
-            if self.cancel_event.is_set():
-                cancelled = True
-                break
+                def on_page_progress(cur, tot, msg):
+                    disp_msg = f"'{pdf_name}' - {msg}"
+                    self.update_current_progress(cur, tot, disp_msg)
 
-            if out_pdf:
-                success_count += 1
-                self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", f"{target_dpi} DPI ✓"))
-                size_str = folder_to_pdf.format_size(out_pdf.stat().st_size)
-                self.log(f"    ✓ High-Res PDF created: '{out_pdf.name}' ({size_str})")
+                try:
+                    out_pdf = folder_to_pdf.convert_pdf_to_high_dpi(
+                        pdf_p,
+                        output_dir=custom_out,
+                        target_dpi=target_dpi,
+                        quality=quality,
+                        overwrite=overwrite,
+                        page_callback=on_page_progress,
+                        cancel_event=self.cancel_event,
+                        delete_source=delete_orig
+                    )
+
+                    if self.cancel_event.is_set():
+                        cancelled = True
+                        break
+
+                    if out_pdf:
+                        success_count += 1
+                        st = f"{target_dpi} DPI (Original Deleted) ✓" if (delete_orig and not pdf_p.exists()) else f"{target_dpi} DPI ✓"
+                        self.root.after(0, lambda p=pdf_p, s=st: self.pdf_tree.set(str(p), "status", s))
+                        size_str = folder_to_pdf.format_size(out_pdf.stat().st_size)
+                        self.log(f"    ✓ High-Res PDF created: '{out_pdf.name}' ({size_str})")
+                        if delete_orig and not pdf_p.exists():
+                            self.log(f"    🗑 Original PDF moved to Recycle Bin: '{pdf_name}'")
+                    else:
+                        self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", "Failed ✗"))
+                        self.log(f"    [!] Failed to re-render '{pdf_name}' at {target_dpi} DPI")
+
+                except Exception as e:
+                    self.log(f"    [!] Error re-rendering '{pdf_name}': {e}")
+                    self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", "Error ✗"))
+
+                self.update_overall_progress(idx, total, f"{idx} / {total} PDFs completed")
+
+        finally:
+            if cancelled or self.cancel_event.is_set():
+                self.update_current_progress(0, 1, "Cancelled.")
+                self.update_overall_progress(0, total, "Operation cancelled by user.")
+                self.log(f"300 DPI conversion cancelled by user. Completed {success_count}/{total} file(s).")
+                self.root.after(0, lambda: self._on_processing_complete(cancelled=True))
             else:
-                self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", "Already 300 DPI ✓"))
-                self.log(f"    [-] Skipped '{pdf_name}' (already 300 DPI or high-res exists)")
-
-            self.update_overall_progress(idx, total, f"{idx} / {total} PDFs completed")
-
-        if cancelled or self.cancel_event.is_set():
-            self.update_current_progress(0, 1, "Cancelled.")
-            self.update_overall_progress(0, total, "Operation cancelled by user.")
-            self.log(f"300 DPI conversion cancelled by user. Completed {success_count}/{total} file(s).")
-            self.root.after(0, lambda: self._on_processing_complete(cancelled=True))
-        else:
-            self.update_current_progress(100, 100, "All 300 DPI conversions finished.")
-            self.update_overall_progress(total, total, f"Finished! {success_count}/{total} 300 DPI PDFs created.")
-            self.log(f"Done! Successfully created {success_count}/{total} high-res 300 DPI PDF(s).")
-            self.root.after(0, lambda: self._on_processing_complete(cancelled=False))
+                self.update_current_progress(100, 100, "All 300 DPI conversions finished.")
+                self.update_overall_progress(total, total, f"Finished! {success_count}/{total} 300 DPI PDFs created.")
+                self.log(f"Done! Successfully created {success_count}/{total} high-res 300 DPI PDF(s).")
+                self.root.after(0, lambda: self._on_processing_complete(cancelled=False))
 
     def _on_processing_complete(self, cancelled=False):
         self.is_processing = False
@@ -1135,6 +1564,543 @@ class PDFConverterApp:
             if custom and Path(custom).exists():
                 target = Path(custom)
         os.startfile(str(target))
+
+    def delete_selected_pdfs(self):
+        selected_ids = self.pdf_tree.selection()
+        if not selected_ids:
+            messagebox.showwarning("No Selection", "Please select one or more PDF files from the list to delete.")
+            return
+
+        paths = [Path(iid) for iid in selected_ids if Path(iid).exists()]
+        if not paths:
+            messagebox.showinfo("Notice", "Selected items no longer exist on disk.")
+            return
+
+        total_bytes = sum(p.stat().st_size for p in paths)
+        size_str = folder_to_pdf.format_size(total_bytes)
+        preview = "\n".join([f"• {p.name} ({folder_to_pdf.format_size(p.stat().st_size)})" for p in paths[:8]])
+        if len(paths) > 8:
+            preview += f"\n... and {len(paths) - 8} more."
+
+        confirm = messagebox.askyesno(
+            "Confirm Delete Selected PDFs",
+            f"Are you sure you want to delete {len(paths)} selected PDF file(s)?\n"
+            f"Total space to free: {size_str}\n\n"
+            f"{preview}\n\n"
+            f"Files will be safely moved to the Windows Recycle Bin.",
+            icon="warning",
+            default="no"
+        )
+        if not confirm:
+            return
+
+        deleted = 0
+        for p in paths:
+            success, msg = folder_to_pdf.safe_delete_path(p, to_trash=True)
+            if success:
+                deleted += 1
+                self.log(f"    🗑 {msg}")
+            else:
+                self.log(f"    [!] {msg}")
+
+        self.log(f"Deleted {deleted}/{len(paths)} PDF file(s). ({size_str} freed)")
+        self.scan_books()
+
+    def delete_selected_folders(self):
+        selected_ids = self.folder_tree.selection()
+        if not selected_ids:
+            messagebox.showwarning("No Selection", "Please select one or more folders or comic archives to delete.")
+            return
+
+        paths = [Path(iid) for iid in selected_ids if Path(iid).exists()]
+        if not paths:
+            messagebox.showinfo("Notice", "Selected items no longer exist on disk.")
+            return
+
+        preview = "\n".join([f"• {p.name}" for p in paths[:8]])
+        if len(paths) > 8:
+            preview += f"\n... and {len(paths) - 8} more."
+
+        confirm = messagebox.askyesno(
+            "Confirm Delete Selected Items",
+            f"CAUTION: Are you sure you want to delete {len(paths)} selected item(s)?\n\n"
+            f"{preview}\n\n"
+            f"Items will be moved to the Windows Recycle Bin.",
+            icon="warning",
+            default="no"
+        )
+        if not confirm:
+            return
+
+        deleted = 0
+        for p in paths:
+            success, msg = folder_to_pdf.safe_delete_path(p, to_trash=True)
+            if success:
+                deleted += 1
+                self.log(f"    🗑 {msg}")
+            else:
+                self.log(f"    [!] {msg}")
+
+        self.log(f"Deleted {deleted}/{len(paths)} item(s).")
+        self.scan_books()
+
+    def open_duplicate_manager(self):
+        if self.active_dupe_window and hasattr(self.active_dupe_window, "top") and self.active_dupe_window.top.winfo_exists():
+            self.active_dupe_window.top.lift()
+            self.active_dupe_window.top.focus_force()
+            return
+        self.active_dupe_window = DuplicateManagerWindow(self, self.current_dir)
+
+
+class DuplicateManagerWindow:
+    """
+    Dedicated Interactive Duplicate & Redundant File Manager
+    Finds and deletes:
+    - Lower-res original PDFs superseded by 300 DPI versions across folders
+    - Comic archives (CBR/CBZ) already converted to PDF across folders
+    - Folders already converted to PDF across folders
+    - Exact duplicate files by SHA-256 checksum across directories
+    """
+    def __init__(self, parent_app, default_dir: Path):
+        self.app = parent_app
+        self.current_dir = Path(default_dir)
+        self.dupes_data = []
+        self.checked_ids = set()
+
+        # Load persisted duplicate settings
+        s = self.app.settings
+        self.workspace_var = tk.BooleanVar(value=s.get("dupe_scan_workspace", True))
+        self.recursive_var = tk.BooleanVar(value=s.get("dupe_scan_recursive", True))
+        self.cross_folder_var = tk.BooleanVar(value=s.get("dupe_include_related", True))
+        self.chk_300_var = tk.BooleanVar(value=s.get("dupe_chk_300", True))
+        self.chk_arch_var = tk.BooleanVar(value=s.get("dupe_chk_arch", True))
+        self.chk_fold_var = tk.BooleanVar(value=s.get("dupe_chk_fold", False))
+        self.chk_exact_var = tk.BooleanVar(value=s.get("dupe_chk_exact", True))
+        self.to_trash_var = tk.BooleanVar(value=s.get("dupe_to_trash", True))
+        self.extra_dirs = [Path(p) for p in s.get("dupe_extra_dirs", []) if Path(p).exists()]
+
+        self.top = tk.Toplevel(self.app.root)
+        self.top.title("🧹 Duplicate & Redundant File Manager")
+        self.top.geometry("1060x660")
+        self.top.minsize(860, 520)
+        self.top.transient(self.app.root)
+
+        self.apply_theme(self.app.dark_mode)
+        self.top.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        self._build_ui()
+        self.start_scan()
+
+    def _on_close(self):
+        self._save_dupe_settings()
+        self.app.active_dupe_window = None
+        self.top.destroy()
+
+    def _save_dupe_settings(self):
+        self.app.settings["dupe_scan_workspace"] = self.workspace_var.get()
+        self.app.settings["dupe_scan_recursive"] = self.recursive_var.get()
+        self.app.settings["dupe_include_related"] = self.cross_folder_var.get()
+        self.app.settings["dupe_chk_300"] = self.chk_300_var.get()
+        self.app.settings["dupe_chk_arch"] = self.chk_arch_var.get()
+        self.app.settings["dupe_chk_fold"] = self.chk_fold_var.get()
+        self.app.settings["dupe_chk_exact"] = self.chk_exact_var.get()
+        self.app.settings["dupe_to_trash"] = self.to_trash_var.get()
+        self.app.settings["dupe_extra_dirs"] = [str(d) for d in self.extra_dirs]
+        self.app._save_settings()
+
+    def apply_theme(self, dark: bool):
+        bg = "#1e1e1e" if dark else "#f5f6f8"
+        try:
+            self.top.configure(bg=bg)
+        except Exception:
+            pass
+
+    def _build_ui(self):
+        main_pad = ttk.Frame(self.top, padding="10")
+        main_pad.pack(fill=tk.BOTH, expand=True)
+
+        # 1. Top Controls Frame
+        ctrl_frame = ttk.LabelFrame(main_pad, text=" Scan Scope & Filter Options ", padding="8")
+        ctrl_frame.pack(fill=tk.X, pady=(0, 8))
+
+        # Row 1: Target directory + browse + add other folder + workspace check
+        row1 = ttk.Frame(ctrl_frame)
+        row1.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(row1, text="Primary Folder:").pack(side=tk.LEFT, padx=(0, 5))
+        self.dir_entry = ttk.Entry(row1)
+        self.dir_entry.insert(0, str(self.current_dir))
+        self.dir_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=4)
+
+        ttk.Button(row1, text="Browse...", command=self._browse_dir).pack(side=tk.LEFT, padx=3)
+        ttk.Button(row1, text="➕ Add Other Folder...", command=self._add_extra_dir).pack(side=tk.LEFT, padx=3)
+        ttk.Checkbutton(row1, text="Scan Entire Workspace (All Artbook Folders)", variable=self.workspace_var).pack(side=tk.LEFT, padx=8)
+
+        # Row 2: Deep search options & extra folder badges
+        row_scope = ttk.Frame(ctrl_frame)
+        row_scope.pack(fill=tk.X, pady=(2, 4))
+        ttk.Checkbutton(row_scope, text="☑ Search Subfolders Recursively", variable=self.recursive_var).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Checkbutton(row_scope, text="☑ Cross-Folder Matching (Include 0. output & 0. Translated)", variable=self.cross_folder_var).pack(side=tk.LEFT, padx=(0, 10))
+
+        self.extra_lbl = ttk.Label(row_scope, text="", font=("Segoe UI", 8, "italic"))
+        self.extra_lbl.pack(side=tk.LEFT, padx=(8, 4))
+
+        self.clear_extra_btn = ttk.Button(row_scope, text="Clear Extra Folders", command=self._clear_extra_dirs)
+        self._update_extra_dirs_label()
+
+        # Row 3: Filter categories + Scan button
+        row2 = ttk.Frame(ctrl_frame)
+        row2.pack(fill=tk.X, pady=(4, 2))
+
+        ttk.Checkbutton(row2, text="☑ Lower-Res PDFs ([300 DPI] Exists)", variable=self.chk_300_var).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Checkbutton(row2, text="☑ Converted Archives (PDF Exists)", variable=self.chk_arch_var).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Checkbutton(row2, text="☑ Exact File Duplicates (SHA-256)", variable=self.chk_exact_var).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Checkbutton(row2, text="☐ Converted Folders", variable=self.chk_fold_var).pack(side=tk.LEFT, padx=(0, 10))
+
+        scan_btn = ttk.Button(row2, text="🔍 Scan Duplicates", style="Action.TButton", command=self.start_scan)
+        scan_btn.pack(side=tk.RIGHT, padx=4)
+
+        # 2. Duplicate Items Treeview
+        tree_frame = ttk.Frame(main_pad)
+        tree_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+
+        columns = ("sel", "type", "duplicate", "size", "kept", "path")
+        self.tree = ttk.Treeview(tree_frame, columns=columns, show="headings", selectmode="extended")
+        self.tree.heading("sel", text="Select")
+        self.tree.heading("type", text="Category")
+        self.tree.heading("duplicate", text="Duplicate File (To Delete)")
+        self.tree.heading("size", text="Size")
+        self.tree.heading("kept", text="Preserved Counterpart (Kept)")
+        self.tree.heading("path", text="Full Path")
+
+        self.tree.column("sel", width=55, anchor=tk.CENTER)
+        self.tree.column("type", width=190)
+        self.tree.column("duplicate", width=250)
+        self.tree.column("size", width=85, anchor=tk.E)
+        self.tree.column("kept", width=250)
+        self.tree.column("path", width=300)
+
+        t_scroll_y = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=self.tree.yview)
+        t_scroll_x = ttk.Scrollbar(tree_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
+        self.tree.configure(yscrollcommand=t_scroll_y.set, xscrollcommand=t_scroll_x.set)
+
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        t_scroll_y.grid(row=0, column=1, sticky="ns")
+        t_scroll_x.grid(row=1, column=0, sticky="ew")
+        tree_frame.rowconfigure(0, weight=1)
+        tree_frame.columnconfigure(0, weight=1)
+
+        # Setup column sorting for duplicate manager
+        setup_treeview_sorting(
+            self.tree,
+            {
+                "sel": "check",
+                "type": "str",
+                "duplicate": "str",
+                "size": "size",
+                "kept": "str",
+                "path": "str"
+            }
+        )
+
+        self.tree.bind("<Button-1>", self._on_tree_click)
+        self.tree.bind("<space>", self._on_tree_space)
+        self.tree.bind("<Double-1>", self._on_tree_double_click)
+
+        # 3. Selection & Filter Toolbar under table
+        sel_bar = ttk.Frame(main_pad)
+        sel_bar.pack(fill=tk.X, pady=(0, 6))
+
+        ttk.Button(sel_bar, text="Select All", command=self.select_all).pack(side=tk.LEFT, padx=2)
+        ttk.Button(sel_bar, text="Deselect All", command=self.deselect_all).pack(side=tk.LEFT, padx=2)
+        ttk.Button(sel_bar, text="Invert Selection", command=self.invert_selection).pack(side=tk.LEFT, padx=2)
+
+        self.trash_cb = ttk.Checkbutton(
+            sel_bar,
+            text="☑ Send to Windows Recycle Bin (Safe & Recoverable)",
+            variable=self.to_trash_var
+        )
+        self.trash_cb.pack(side=tk.LEFT, padx=12)
+
+        self.summary_lbl = ttk.Label(
+            sel_bar,
+            text="0 items selected | 0 MB recoverable",
+            font=("Segoe UI", 9, "bold")
+        )
+        self.summary_lbl.pack(side=tk.RIGHT, padx=4)
+
+        # 4. Action Buttons Bar
+        act_bar = ttk.Frame(main_pad)
+        act_bar.pack(fill=tk.X)
+
+        self.delete_btn = ttk.Button(
+            act_bar,
+            text="🗑 Delete Selected Duplicates",
+            style="Action.TButton",
+            command=self.delete_selected
+        )
+        self.delete_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.open_path_btn = ttk.Button(
+            act_bar,
+            text="📂 Open Containing Folder",
+            command=self._open_selected_path
+        )
+        self.open_path_btn.pack(side=tk.LEFT, padx=4)
+
+        self.status_lbl = ttk.Label(act_bar, text="Ready.", font=("Segoe UI", 8, "italic"))
+        self.status_lbl.pack(side=tk.LEFT, padx=10)
+
+        ttk.Button(act_bar, text="Close", command=self._on_close).pack(side=tk.RIGHT)
+
+    def _update_extra_dirs_label(self):
+        if self.extra_dirs:
+            names = ", ".join(d.name for d in self.extra_dirs[:2])
+            suffix = f" (+{len(self.extra_dirs)-2} more)" if len(self.extra_dirs) > 2 else ""
+            self.extra_lbl.configure(text=f"Extra search folders: {names}{suffix}")
+            self.clear_extra_btn.pack(side=tk.LEFT, padx=4)
+        else:
+            self.extra_lbl.configure(text="")
+            self.clear_extra_btn.pack_forget()
+
+    def _add_extra_dir(self):
+        new_d = filedialog.askdirectory(title="Select Additional Folder to Scan for Duplicates")
+        if new_d:
+            p = Path(new_d).resolve()
+            if p not in self.extra_dirs:
+                self.extra_dirs.append(p)
+                self._update_extra_dirs_label()
+                self._save_dupe_settings()
+                self.start_scan()
+
+    def _clear_extra_dirs(self):
+        self.extra_dirs.clear()
+        self._update_extra_dirs_label()
+        self._save_dupe_settings()
+        self.start_scan()
+
+    def _browse_dir(self):
+        new_d = filedialog.askdirectory(initialdir=self.dir_entry.get().strip() or str(self.current_dir))
+        if new_d:
+            self.dir_entry.delete(0, tk.END)
+            self.dir_entry.insert(0, new_d)
+            self.workspace_var.set(False)
+            self._save_dupe_settings()
+            self.start_scan()
+
+    def start_scan(self):
+        self.tree.delete(*self.tree.get_children())
+        self.checked_ids.clear()
+        self.delete_btn.configure(state=tk.DISABLED)
+        self.status_lbl.configure(text="Scanning for duplicate files across folders...")
+        self.summary_lbl.configure(text="Scanning...")
+
+        target_dir = Path(self.dir_entry.get().strip() or self.current_dir)
+        if self.workspace_var.get():
+            ws = self.app.current_dir
+            if ws.name.startswith("0. Artbook") and ws.parent.exists():
+                ws = ws.parent
+            scan_dirs = [ws]
+        else:
+            scan_dirs = [target_dir]
+
+        # Include any extra folders added by user
+        for ed in self.extra_dirs:
+            if ed not in scan_dirs:
+                scan_dirs.append(ed)
+
+        chk_300 = self.chk_300_var.get()
+        chk_arch = self.chk_arch_var.get()
+        chk_fold = self.chk_fold_var.get()
+        chk_exact = self.chk_exact_var.get()
+        is_rec = self.recursive_var.get()
+        is_cross = self.cross_folder_var.get()
+
+        self._save_dupe_settings()
+
+        def scan_worker():
+            try:
+                dupes = folder_to_pdf.find_all_duplicates(
+                    scan_dirs,
+                    recursive=is_rec,
+                    include_related_dirs=is_cross,
+                    check_300_dpi=chk_300,
+                    check_archives=chk_arch,
+                    check_exact=chk_exact,
+                    check_folders=chk_fold
+                )
+                self.top.after(0, lambda: self._on_scan_finished(dupes))
+            except Exception as e:
+                self.top.after(0, lambda: self._on_scan_error(e))
+
+        threading.Thread(target=scan_worker, daemon=True).start()
+
+    def _on_scan_finished(self, dupes):
+        self.dupes_data = dupes
+        self.tree.delete(*self.tree.get_children())
+        self.checked_ids.clear()
+
+        for d in dupes:
+            iid = d['id']
+            self.checked_ids.add(iid)
+            self.tree.insert(
+                "",
+                tk.END,
+                iid=iid,
+                values=(
+                    "[✓]",
+                    d['type_label'],
+                    d['duplicate_path'].name,
+                    d['duplicate_size_str'],
+                    d['kept_path'].name,
+                    str(d['duplicate_path'].parent)
+                )
+            )
+
+        self.delete_btn.configure(state=tk.NORMAL if dupes else tk.DISABLED)
+        self.status_lbl.configure(text=f"Scan complete. Found {len(dupes)} duplicate/redundant item(s).")
+        self.update_summary()
+
+    def _on_scan_error(self, err):
+        self.status_lbl.configure(text=f"Scan failed: {err}")
+        self.delete_btn.configure(state=tk.DISABLED)
+        messagebox.showerror("Scan Error", f"Failed to scan duplicates: {err}")
+
+    def _on_tree_click(self, event):
+        region = self.tree.identify_region(event.x, event.y)
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        col = self.tree.identify_column(event.x)
+        if col == "#1" or region == "cell":
+            self._toggle_check(iid)
+
+    def _on_tree_space(self, event):
+        sel = self.tree.selection()
+        for iid in sel:
+            self._toggle_check(iid)
+
+    def _on_tree_double_click(self, event):
+        self._open_selected_path()
+
+    def _toggle_check(self, iid):
+        if iid in self.checked_ids:
+            self.checked_ids.remove(iid)
+            new_sym = "[ ]"
+        else:
+            self.checked_ids.add(iid)
+            new_sym = "[✓]"
+        vals = list(self.tree.item(iid, "values"))
+        if vals:
+            vals[0] = new_sym
+            self.tree.item(iid, values=vals)
+        self.update_summary()
+
+    def select_all(self):
+        for iid in self.tree.get_children():
+            self.checked_ids.add(iid)
+            vals = list(self.tree.item(iid, "values"))
+            if vals:
+                vals[0] = "[✓]"
+                self.tree.item(iid, values=vals)
+        self.update_summary()
+
+    def deselect_all(self):
+        self.checked_ids.clear()
+        for iid in self.tree.get_children():
+            vals = list(self.tree.item(iid, "values"))
+            if vals:
+                vals[0] = "[ ]"
+                self.tree.item(iid, values=vals)
+        self.update_summary()
+
+    def invert_selection(self):
+        for iid in self.tree.get_children():
+            if iid in self.checked_ids:
+                self.checked_ids.remove(iid)
+                new_sym = "[ ]"
+            else:
+                self.checked_ids.add(iid)
+                new_sym = "[✓]"
+            vals = list(self.tree.item(iid, "values"))
+            if vals:
+                vals[0] = new_sym
+                self.tree.item(iid, values=vals)
+        self.update_summary()
+
+    def update_summary(self):
+        selected_count = len(self.checked_ids)
+        dupe_dict = {d['id']: d for d in self.dupes_data}
+        selected_bytes = sum(dupe_dict[iid]['duplicate_size'] for iid in self.checked_ids if iid in dupe_dict)
+        size_str = folder_to_pdf.format_size(selected_bytes)
+        self.summary_lbl.configure(text=f"Selected: {selected_count} item(s) | {size_str} recoverable")
+        self.delete_btn.configure(
+            state=tk.NORMAL if selected_count > 0 else tk.DISABLED,
+            text=f"🗑 Delete Selected ({selected_count})" if selected_count > 0 else "🗑 Delete Selected Duplicates"
+        )
+
+    def _open_selected_path(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        iid = sel[0]
+        dupe_dict = {d['id']: d for d in self.dupes_data}
+        if iid in dupe_dict:
+            p = dupe_dict[iid]['duplicate_path']
+            parent = p.parent if p.is_file() else p
+            if parent.exists():
+                os.startfile(str(parent))
+
+    def delete_selected(self):
+        if not self.checked_ids:
+            messagebox.showwarning("No Items Selected", "Please select one or more duplicate files to delete.")
+            return
+
+        dupe_dict = {d['id']: d for d in self.dupes_data}
+        targets = [dupe_dict[iid] for iid in self.checked_ids if iid in dupe_dict]
+        total_bytes = sum(t['duplicate_size'] for t in targets)
+        size_str = folder_to_pdf.format_size(total_bytes)
+        to_trash = self.to_trash_var.get()
+        dest_mode = "Windows Recycle Bin (Safe & Recoverable)" if to_trash else "PERMANENT DELETION (Cannot be undone)"
+
+        preview = "\n".join([f"• [{t['type_label']}] {t['duplicate_path'].name} ({t['duplicate_size_str']})" for t in targets[:8]])
+        if len(targets) > 8:
+            preview += f"\n... and {len(targets) - 8} more."
+
+        confirm = messagebox.askyesno(
+            "Confirm Delete Duplicate Files",
+            f"Are you sure you want to delete {len(targets)} duplicate file(s)?\n\n"
+            f"Total Disk Space to Free: {size_str}\n"
+            f"Disposal Method: {dest_mode}\n\n"
+            f"{preview}\n\n"
+            f"All counterpart preserved files will remain safely intact.",
+            icon="warning",
+            default="no"
+        )
+        if not confirm:
+            return
+
+        deleted_count = 0
+        self.delete_btn.configure(state=tk.DISABLED, text="Deleting...")
+        self.status_lbl.configure(text=f"Deleting {len(targets)} duplicate files...")
+
+        for t in targets:
+            success, msg = folder_to_pdf.safe_delete_path(t['duplicate_path'], to_trash=to_trash)
+            if success:
+                deleted_count += 1
+                self.app.log(f"    🗑 {msg}")
+            else:
+                self.app.log(f"    [!] {msg}")
+
+        self.app.log(f"Duplicate cleanup finished: Removed {deleted_count}/{len(targets)} duplicate(s), freed {size_str}.")
+        messagebox.showinfo(
+            "Cleanup Complete",
+            f"Successfully deleted {deleted_count} duplicate file(s)!\n"
+            f"Freed: {size_str} of disk space."
+        )
+
+        # Refresh lists
+        self.start_scan()
+        self.app.scan_books()
 
 
 def main():

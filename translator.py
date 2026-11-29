@@ -25,6 +25,17 @@ from pathlib import Path
 from PIL import Image, ImageOps, ImageDraw, ImageFont
 import numpy as np
 
+# Disable decompression bomb limits for large scans / foldouts
+Image.MAX_IMAGE_PIXELS = None
+
+# Optional fast assembly via img2pdf if installed
+HAS_IMG2PDF = False
+try:
+    import img2pdf
+    HAS_IMG2PDF = True
+except ImportError:
+    pass
+
 # Check available PDF rendering engine (pypdfium2)
 HAS_PDFIUM = False
 try:
@@ -543,7 +554,7 @@ def translate_pdf_file(
         return None, []
 
     # Use a temporary directory for rendered pages to keep memory footprint flat
-    with tempfile.TemporaryDirectory(prefix="pdf_trans_") as temp_dir_str:
+    with tempfile.TemporaryDirectory(prefix="pdf_trans_", ignore_cleanup_errors=True) as temp_dir_str:
         temp_dir = Path(temp_dir_str)
         translated_image_paths = []
 
@@ -615,22 +626,36 @@ def translate_pdf_file(
                 if page_callback:
                     page_callback(total_pages, total_pages, "Compiling Translated PDF...")
 
-                first_img = Image.open(translated_image_paths[0])
-                remaining_imgs = [Image.open(p) for p in translated_image_paths[1:]]
+                if HAS_IMG2PDF:
+                    with open(out_pdf_path, 'wb') as f:
+                        f.write(img2pdf.convert([str(p) for p in translated_image_paths]))
+                else:
+                    first_img = None
+                    remaining_imgs = []
+                    try:
+                        first_img = Image.open(translated_image_paths[0])
+                        remaining_imgs = [Image.open(p) for p in translated_image_paths[1:]]
 
-                first_img.save(
-                    out_pdf_path,
-                    "PDF",
-                    resolution=float(dpi),
-                    save_all=True,
-                    append_images=remaining_imgs,
-                    quality=quality,
-                    subsampling=0
-                )
-
-                first_img.close()
-                for im in remaining_imgs:
-                    im.close()
+                        first_img.save(
+                            out_pdf_path,
+                            "PDF",
+                            resolution=float(dpi),
+                            save_all=True,
+                            append_images=remaining_imgs,
+                            quality=quality,
+                            subsampling=0
+                        )
+                    finally:
+                        if first_img:
+                            try:
+                                first_img.close()
+                            except Exception:
+                                pass
+                        for im in remaining_imgs:
+                            try:
+                                im.close()
+                            except Exception:
+                                pass
 
             # Save companion guide if requested
             if mode in ("guide", "both"):

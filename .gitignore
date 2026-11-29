@@ -37,3 +37,6 @@ tmp/
 # Translation guide outputs
 *(English Translation Guide).*
 test_write.txt
+
+# Local user configurations
+settings.json
