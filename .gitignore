@@ -14,6 +14,10 @@ env/
 *Artbooks/
 *Books/
 0. output/
+0. Translated/
+0. Needs Conversion/
+logs/
+models/
 temp/
 tmp/
 
@@ -33,6 +37,7 @@ tmp/
 *.7z
 *.cbz
 *.cbr
+*.cb7
 
 # Translation guide outputs
 *(English Translation Guide).*

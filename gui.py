@@ -11,11 +11,13 @@ import time
 import json
 import re
 import queue
+import shutil
+import subprocess
 import threading
 import traceback
 from pathlib import Path
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, simpledialog
 
 # Ensure script directory is prioritized in sys.path
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -32,12 +34,14 @@ SETTINGS_PATH = SCRIPT_DIR / "settings.json"
 DEFAULT_SETTINGS = {
     "dark_mode": False,
     "last_dir": "",
+    "batch_mode": "separate",
     "quality": 100,
     "dpi": 200,
     "overwrite": False,
     "delete_source": False,
     "delete_orig_pdf": False,
     "output_same": True,
+    "preserve_dir_structure": True,
     "custom_output_dir": "",
     "enable_trans": False,
     "trans_mode": "replace",
@@ -180,6 +184,9 @@ if hasattr(threading, "excepthook"):
 # Import core modules
 import folder_to_pdf
 import translator
+import dnd_helper
+import reader
+import book_editor
 
 
 class PDFConverterApp:
@@ -197,6 +204,8 @@ class PDFConverterApp:
         # Discovered items
         self.discovered_folders = []
         self.discovered_pdfs = []
+        self.folder_items_data = []
+        self.pdf_items_data = []
         self.active_dupe_window = None
 
         # Load persistent settings
@@ -225,6 +234,9 @@ class PDFConverterApp:
         self.apply_theme(self.dark_mode)
         self._start_log_consumer()
 
+        # Enable dragging photos/PDFs from Explorer directly into the application window
+        dnd_helper.register_drop_target(self.root, self._on_main_window_files_dropped)
+
         # Save settings when window closes
         self.root.protocol("WM_DELETE_WINDOW", self._on_app_close)
 
@@ -249,6 +261,8 @@ class PDFConverterApp:
         try:
             self.settings["dark_mode"] = self.dark_mode
             self.settings["last_dir"] = str(self.current_dir)
+            if hasattr(self, "batch_mode_var"):
+                self.settings["batch_mode"] = self.batch_mode_var.get()
             if hasattr(self, "quality_var"):
                 self.settings["quality"] = self.quality_var.get()
             if hasattr(self, "dpi_var"):
@@ -261,6 +275,8 @@ class PDFConverterApp:
                 self.settings["delete_orig_pdf"] = self.delete_orig_pdf_var.get()
             if hasattr(self, "output_same_var"):
                 self.settings["output_same"] = self.output_same_var.get()
+            if hasattr(self, "preserve_dir_var"):
+                self.settings["preserve_dir_structure"] = self.preserve_dir_var.get()
             if hasattr(self, "custom_output_entry"):
                 self.settings["custom_output_dir"] = self.custom_output_entry.get().strip()
             if hasattr(self, "enable_trans_var"):
@@ -479,6 +495,14 @@ class PDFConverterApp:
         )
         self.theme_btn.pack(side=tk.RIGHT, padx=(6, 0))
 
+        reg_reader_btn = ttk.Button(
+            top_frame,
+            text="📖 Windows Reader Setup",
+            style="Action.TButton",
+            command=self.register_windows_reader
+        )
+        reg_reader_btn.pack(side=tk.RIGHT, padx=(6, 0))
+
         # ==========================================
         # 2. MIDDLE SPLIT: Dual-Tab Items List & Settings
         # ==========================================
@@ -495,14 +519,28 @@ class PDFConverterApp:
         folder_tab = ttk.Frame(self.left_notebook, padding="6")
         self.left_notebook.add(folder_tab, text="  📁 Folders & Comic Archives (CBR/CBZ)  ")
 
-        columns_f = ("name", "images", "status")
+        # Top Directory Filter Toolbar
+        folder_filter_bar = ttk.Frame(folder_tab)
+        folder_filter_bar.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(folder_filter_bar, text="📁 Directory Filter:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 4))
+        self.folder_dir_filter_var = tk.StringVar(value="All Directories")
+        self.folder_dir_filter_cb = ttk.Combobox(folder_filter_bar, textvariable=self.folder_dir_filter_var, state="readonly", width=28)
+        self.folder_dir_filter_cb.pack(side=tk.LEFT, padx=(0, 4))
+        self.folder_dir_filter_cb.bind("<<ComboboxSelected>>", lambda e: self._apply_folder_filter())
+        ttk.Button(folder_filter_bar, text="Clear", width=5, command=self._clear_folder_filter).pack(side=tk.LEFT, padx=2)
+        ttk.Button(folder_filter_bar, text="☑ Select Directory", command=self._select_all_in_folder_dir).pack(side=tk.LEFT, padx=2)
+        ttk.Button(folder_filter_bar, text="📁 Move Selected...", command=self.move_selected_to_subfolder).pack(side=tk.LEFT, padx=2)
+
+        columns_f = ("name", "dir", "images", "status")
         self.folder_tree = ttk.Treeview(folder_tab, columns=columns_f, show="headings", selectmode="extended")
         self.folder_tree.heading("name", text="Folder / Comic Archive Title")
+        self.folder_tree.heading("dir", text="Directory / Subfolder")
         self.folder_tree.heading("images", text="Content")
         self.folder_tree.heading("status", text="Status")
-        self.folder_tree.column("name", width=330)
-        self.folder_tree.column("images", width=90, anchor=tk.CENTER)
-        self.folder_tree.column("status", width=120, anchor=tk.CENTER)
+        self.folder_tree.column("name", width=260)
+        self.folder_tree.column("dir", width=170)
+        self.folder_tree.column("images", width=80, anchor=tk.CENTER)
+        self.folder_tree.column("status", width=110, anchor=tk.CENTER)
 
         tree_scroll_f = ttk.Scrollbar(folder_tab, orient=tk.VERTICAL, command=self.folder_tree.yview)
         self.folder_tree.configure(yscrollcommand=tree_scroll_f.set)
@@ -510,15 +548,20 @@ class PDFConverterApp:
         self.folder_tree.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         tree_scroll_f.pack(side=tk.RIGHT, fill=tk.Y, before=self.folder_tree)
 
-        # Configure sortable columns (Clicking column header organizes by Status, Name, or Content)
-        setup_treeview_sorting(self.folder_tree, {"name": "str", "images": "num", "status": "status"})
+        # Configure sortable columns (Clicking column header organizes by Status, Name, Directory, or Content)
+        setup_treeview_sorting(self.folder_tree, {"name": "str", "dir": "str", "images": "num", "status": "status"})
 
         folder_btn_bar = ttk.Frame(folder_tab)
         folder_btn_bar.pack(fill=tk.X, pady=(6, 0))
 
         ttk.Button(folder_btn_bar, text="Select All", command=lambda: self.folder_tree.selection_set(self.folder_tree.get_children())).pack(side=tk.LEFT, padx=2)
         ttk.Button(folder_btn_bar, text="Deselect All", command=lambda: self.folder_tree.selection_remove(self.folder_tree.get_children())).pack(side=tk.LEFT, padx=2)
-        ttk.Button(folder_btn_bar, text="🗑 Delete Selected...", command=self.delete_selected_folders).pack(side=tk.LEFT, padx=4)
+        ttk.Button(folder_btn_bar, text="📖 Read Book", command=self.open_selected_folder_in_reader).pack(side=tk.LEFT, padx=3)
+        ttk.Button(folder_btn_bar, text="✏️ Rearrange / Edit", command=self.open_selected_folder_in_editor).pack(side=tk.LEFT, padx=3)
+        ttk.Button(folder_btn_bar, text="🗑 Delete Selected...", command=self.delete_selected_folders).pack(side=tk.LEFT, padx=3)
+
+        self.folder_tree.bind("<Double-Button-1>", lambda e: self.open_selected_folder_in_reader())
+        self.folder_tree.bind("<Button-3>", self._show_folder_context_menu)
 
         self.folder_count_lbl = ttk.Label(folder_btn_bar, text="0 folders found", font=("Segoe UI", 9, "italic"))
         self.folder_count_lbl.pack(side=tk.RIGHT, padx=5)
@@ -529,14 +572,28 @@ class PDFConverterApp:
         pdf_tab_view = ttk.Frame(self.left_notebook, padding="6")
         self.left_notebook.add(pdf_tab_view, text="  📄 Existing PDF Files  ")
 
-        columns_p = ("name", "pages", "status")
+        # Top Directory Filter Toolbar
+        pdf_filter_bar = ttk.Frame(pdf_tab_view)
+        pdf_filter_bar.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(pdf_filter_bar, text="📁 Directory Filter:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 4))
+        self.pdf_dir_filter_var = tk.StringVar(value="All Directories")
+        self.pdf_dir_filter_cb = ttk.Combobox(pdf_filter_bar, textvariable=self.pdf_dir_filter_var, state="readonly", width=28)
+        self.pdf_dir_filter_cb.pack(side=tk.LEFT, padx=(0, 4))
+        self.pdf_dir_filter_cb.bind("<<ComboboxSelected>>", lambda e: self._apply_pdf_filter())
+        ttk.Button(pdf_filter_bar, text="Clear", width=5, command=self._clear_pdf_filter).pack(side=tk.LEFT, padx=2)
+        ttk.Button(pdf_filter_bar, text="☑ Select Directory", command=self._select_all_in_pdf_dir).pack(side=tk.LEFT, padx=2)
+        ttk.Button(pdf_filter_bar, text="📁 Move Selected...", command=self.move_selected_to_subfolder).pack(side=tk.LEFT, padx=2)
+
+        columns_p = ("name", "dir", "pages", "status")
         self.pdf_tree = ttk.Treeview(pdf_tab_view, columns=columns_p, show="headings", selectmode="extended")
         self.pdf_tree.heading("name", text="PDF Document Title")
+        self.pdf_tree.heading("dir", text="Directory / Subfolder")
         self.pdf_tree.heading("pages", text="Pages")
         self.pdf_tree.heading("status", text="Status")
-        self.pdf_tree.column("name", width=330)
+        self.pdf_tree.column("name", width=260)
+        self.pdf_tree.column("dir", width=170)
         self.pdf_tree.column("pages", width=70, anchor=tk.CENTER)
-        self.pdf_tree.column("status", width=120, anchor=tk.CENTER)
+        self.pdf_tree.column("status", width=110, anchor=tk.CENTER)
 
         tree_scroll_p = ttk.Scrollbar(pdf_tab_view, orient=tk.VERTICAL, command=self.pdf_tree.yview)
         self.pdf_tree.configure(yscrollcommand=tree_scroll_p.set)
@@ -544,16 +601,22 @@ class PDFConverterApp:
         self.pdf_tree.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         tree_scroll_p.pack(side=tk.RIGHT, fill=tk.Y, before=self.pdf_tree)
 
-        # Configure sortable columns (Clicking column header organizes by Status, Name, or Pages)
-        setup_treeview_sorting(self.pdf_tree, {"name": "str", "pages": "num", "status": "status"})
+        # Configure sortable columns (Clicking column header organizes by Status, Name, Directory, or Pages)
+        setup_treeview_sorting(self.pdf_tree, {"name": "str", "dir": "str", "pages": "num", "status": "status"})
 
         pdf_btn_bar = ttk.Frame(pdf_tab_view)
         pdf_btn_bar.pack(fill=tk.X, pady=(6, 0))
 
         ttk.Button(pdf_btn_bar, text="Select All", command=lambda: self.pdf_tree.selection_set(self.pdf_tree.get_children())).pack(side=tk.LEFT, padx=2)
         ttk.Button(pdf_btn_bar, text="Deselect All", command=lambda: self.pdf_tree.selection_remove(self.pdf_tree.get_children())).pack(side=tk.LEFT, padx=2)
-        ttk.Button(pdf_btn_bar, text="🗑 Delete Selected...", command=self.delete_selected_pdfs).pack(side=tk.LEFT, padx=4)
-        ttk.Button(pdf_btn_bar, text="➕ Add PDF File(s)...", style="Action.TButton", command=self.add_custom_pdfs).pack(side=tk.LEFT, padx=4)
+        ttk.Button(pdf_btn_bar, text="📖 Read Book", command=self.open_selected_pdf_in_reader).pack(side=tk.LEFT, padx=3)
+        ttk.Button(pdf_btn_bar, text="✏️ Rearrange Pages", command=self.open_selected_pdf_in_editor).pack(side=tk.LEFT, padx=3)
+        ttk.Button(pdf_btn_bar, text="🎨 Photoshop (PDF)", command=self.open_selected_pdf_in_photoshop).pack(side=tk.LEFT, padx=3)
+        ttk.Button(pdf_btn_bar, text="➕ Add PDF(s)...", style="Action.TButton", command=self.add_custom_pdfs).pack(side=tk.LEFT, padx=3)
+        ttk.Button(pdf_btn_bar, text="🗑 Delete Selected...", command=self.delete_selected_pdfs).pack(side=tk.LEFT, padx=3)
+
+        self.pdf_tree.bind("<Double-Button-1>", lambda e: self.open_selected_pdf_in_reader())
+        self.pdf_tree.bind("<Button-3>", self._show_pdf_context_menu)
 
         self.pdf_count_lbl = ttk.Label(pdf_btn_bar, text="0 PDFs found", font=("Segoe UI", 9, "italic"))
         self.pdf_count_lbl.pack(side=tk.RIGHT, padx=5)
@@ -568,7 +631,14 @@ class PDFConverterApp:
         pdf_tab = ttk.Frame(settings_notebook, padding="10")
         settings_notebook.add(pdf_tab, text="  PDF & Output Settings  ")
 
-        ttk.Label(pdf_tab, text="Quality Preset:", style="SubHeader.TLabel").pack(anchor=tk.W, pady=(0, 4))
+        ttk.Label(pdf_tab, text="Multiple Folders Batch Mode:", style="SubHeader.TLabel").pack(anchor=tk.W, pady=(0, 4))
+        self.batch_mode_var = tk.StringVar(value=self.settings.get("batch_mode", "separate"))
+        bm_frame = ttk.Frame(pdf_tab)
+        bm_frame.pack(fill=tk.X, pady=(0, 6))
+        ttk.Radiobutton(bm_frame, text="Separate PDFs (One PDF per folder - Default)", variable=self.batch_mode_var, value="separate", command=self._update_action_button_text).pack(anchor=tk.W)
+        ttk.Radiobutton(bm_frame, text="Combine into 1 PDF (Merge all selected folders)", variable=self.batch_mode_var, value="combine", command=self._update_action_button_text).pack(anchor=tk.W)
+
+        ttk.Label(pdf_tab, text="Quality Preset:", style="SubHeader.TLabel").pack(anchor=tk.W, pady=(4, 4))
         self.quality_var = tk.IntVar(value=self.settings.get("quality", 100))
         q_frame = ttk.Frame(pdf_tab)
         q_frame.pack(fill=tk.X, pady=(0, 6))
@@ -619,6 +689,14 @@ class PDFConverterApp:
         self.custom_output_btn = ttk.Button(out_box, text="...", width=3, command=self.browse_output_directory)
         self.custom_output_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         self.custom_output_btn.pack(side=tk.LEFT)
+
+        self.preserve_dir_var = tk.BooleanVar(value=self.settings.get("preserve_dir_structure", True))
+        self.preserve_dir_cb = ttk.Checkbutton(
+            pdf_tab,
+            text="📁 Preserve subfolder directory structure in custom output",
+            variable=self.preserve_dir_var
+        )
+        self.preserve_dir_cb.pack(anchor=tk.W, pady=(4, 6))
         self._toggle_output_entry()
 
         # Tab 2: Translation Options (Optional)
@@ -682,8 +760,8 @@ class PDFConverterApp:
         self.r_eng_ollama.pack(anchor=tk.W)
 
         # Wire variable traces to persist settings automatically on change
-        for v in (self.quality_var, self.dpi_var, self.overwrite_var, self.delete_source_var,
-                  self.delete_orig_pdf_var, self.output_same_var, self.enable_trans_var,
+        for v in (self.batch_mode_var, self.quality_var, self.dpi_var, self.overwrite_var, self.delete_source_var,
+                  self.delete_orig_pdf_var, self.output_same_var, self.preserve_dir_var, self.enable_trans_var,
                   self.trans_mode_var, self.engine_var):
             v.trace_add("write", lambda *args: self._save_settings())
 
@@ -737,9 +815,10 @@ class PDFConverterApp:
         action_bar = ttk.Frame(main_frame)
         action_bar.pack(fill=tk.X, pady=(0, 8))
 
+        initial_start_text = "📚 Combine Selected Folders into 1 PDF" if self.settings.get("batch_mode") == "combine" else "🚀 Convert Selected Folders to Separate PDFs"
         self.start_btn = ttk.Button(
             action_bar,
-            text="🚀 Convert Selected Folders & CBRs to PDF",
+            text=initial_start_text,
             style="Primary.TButton",
             command=self.start_processing
         )
@@ -816,10 +895,24 @@ class PDFConverterApp:
             self.log("🛑 Cancellation requested! Halting operations after cleaning up temporary files...")
             self.update_current_progress(0, 1, "Cancelling... disposing temporary files")
 
+    def _update_action_button_text(self):
+        tab_idx = 0
+        try:
+            tab_idx = self.left_notebook.index(self.left_notebook.select())
+        except Exception:
+            pass
+        if tab_idx == 0:
+            if hasattr(self, "batch_mode_var") and self.batch_mode_var.get() == "combine":
+                self.start_btn.configure(text="📚 Combine Selected Folders into 1 PDF")
+            else:
+                self.start_btn.configure(text="🚀 Convert Selected Folders to Separate PDFs")
+        else:
+            self.start_btn.configure(text="🌐 Translate Selected PDF Files")
+
     def _on_notebook_tab_changed(self, event):
         tab_idx = self.left_notebook.index(self.left_notebook.select())
         if tab_idx == 0:
-            self.start_btn.configure(text="🚀 Convert Selected Folders & CBRs to PDF")
+            self._update_action_button_text()
             try:
                 self.rerender_300_btn.pack_forget()
             except Exception:
@@ -845,6 +938,8 @@ class PDFConverterApp:
         state = tk.NORMAL if is_custom else tk.DISABLED
         self.custom_output_entry.configure(state=state)
         self.custom_output_btn.configure(state=state)
+        if hasattr(self, "preserve_dir_cb"):
+            self.preserve_dir_cb.configure(state=state)
 
     def _toggle_translation_controls(self):
         tab_idx = 0
@@ -926,6 +1021,118 @@ class PDFConverterApp:
             self.custom_output_entry.insert(0, selected)
             self._save_settings()
 
+    def _get_target_output_dir(self, item: Path, custom_out: Path | None) -> Path:
+        """
+        Determines destination directory for an item.
+        If custom_out is None, saves alongside item (in item.parent).
+        If custom_out is provided:
+          - If preserve_dir_structure is enabled, replicates the relative subfolder
+            path under custom_out.
+          - Otherwise, saves directly into custom_out.
+        """
+        if not custom_out:
+            return item.parent
+
+        preserve = self.preserve_dir_var.get() if hasattr(self, "preserve_dir_var") else True
+        if preserve and hasattr(self, "current_dir") and self.current_dir:
+            try:
+                rel = item.parent.relative_to(self.current_dir)
+                return (custom_out / rel).resolve()
+            except (ValueError, Exception):
+                pass
+
+        return custom_out.resolve()
+
+    def _set_folder_status(self, iid: str, status_text: str):
+        for item in self.folder_items_data:
+            if item["iid"] == iid:
+                item["status"] = status_text
+                break
+        if self.folder_tree.exists(iid):
+            self.folder_tree.set(iid, "status", status_text)
+
+    def _set_pdf_status(self, iid: str, status_text: str):
+        for item in self.pdf_items_data:
+            if item["iid"] == iid:
+                item["status"] = status_text
+                break
+        if self.pdf_tree.exists(iid):
+            self.pdf_tree.set(iid, "status", status_text)
+
+    def _apply_folder_filter(self):
+        selected_filter = self.folder_dir_filter_var.get()
+        self.folder_tree.delete(*self.folder_tree.get_children())
+
+        visible_count = 0
+        is_all = selected_filter.startswith("All Directories") or not selected_filter
+
+        for item in self.folder_items_data:
+            if is_all or item["dir"] == selected_filter:
+                self.folder_tree.insert(
+                    "", tk.END,
+                    iid=item["iid"],
+                    values=(item["name"], item["dir"], item["content"], item["status"])
+                )
+                visible_count += 1
+
+        total = len(self.folder_items_data)
+        if not is_all:
+            self.folder_count_lbl.config(text=f"{visible_count} of {total} shown ({selected_filter})")
+        else:
+            folders_cnt = sum(1 for d in self.folder_items_data if not d.get("is_archive"))
+            archives_cnt = total - folders_cnt
+            self.folder_count_lbl.config(text=f"{folders_cnt} folder(s), {archives_cnt} archive(s)")
+
+    def _clear_folder_filter(self):
+        if hasattr(self, "folder_dir_filter_cb"):
+            values = self.folder_dir_filter_cb.cget("values")
+            if values:
+                self.folder_dir_filter_var.set(values[0])
+            else:
+                self.folder_dir_filter_var.set("All Directories")
+        self._apply_folder_filter()
+
+    def _select_all_in_folder_dir(self):
+        visible = self.folder_tree.get_children()
+        if visible:
+            self.folder_tree.selection_set(visible)
+
+    def _apply_pdf_filter(self):
+        selected_filter = self.pdf_dir_filter_var.get()
+        self.pdf_tree.delete(*self.pdf_tree.get_children())
+
+        visible_count = 0
+        is_all = selected_filter.startswith("All Directories") or not selected_filter
+
+        for item in self.pdf_items_data:
+            if is_all or item["dir"] == selected_filter:
+                self.pdf_tree.insert(
+                    "", tk.END,
+                    iid=item["iid"],
+                    values=(item["name"], item["dir"], item["pages"], item["status"])
+                )
+                visible_count += 1
+
+        total = len(self.pdf_items_data)
+        if not is_all:
+            self.pdf_count_lbl.config(text=f"{visible_count} of {total} shown ({selected_filter})")
+        else:
+            self.pdf_count_lbl.config(text=f"{total} PDF(s) found")
+
+    def _clear_pdf_filter(self):
+        if hasattr(self, "pdf_dir_filter_cb"):
+            values = self.pdf_dir_filter_cb.cget("values")
+            if values:
+                self.pdf_dir_filter_var.set(values[0])
+            else:
+                self.pdf_dir_filter_var.set("All Directories")
+        self._apply_pdf_filter()
+
+    def _select_all_in_pdf_dir(self):
+        visible = self.pdf_tree.get_children()
+        if visible:
+            self.pdf_tree.selection_set(visible)
+
     def add_custom_pdfs(self):
         """Allows user to select PDF files from anywhere on disk to add to the PDF list."""
         files = filedialog.askopenfilenames(
@@ -937,14 +1144,31 @@ class PDFConverterApp:
             added_count = 0
             for f_str in files:
                 p = Path(f_str)
-                if str(p) not in [self.pdf_tree.item(iid)['values'][0] for iid in self.pdf_tree.get_children()]:
+                if not any(item["iid"] == str(p) for item in self.pdf_items_data):
                     page_cnt = translator.get_pdf_page_count(p)
-                    self.pdf_tree.insert("", tk.END, iid=str(p), values=(p.name, page_cnt, "Ready"))
-                    self.pdf_tree.selection_add(str(p))
+                    try:
+                        rel = str(p.parent.relative_to(self.current_dir))
+                        dir_display = "(Root Directory)" if rel == "." else rel
+                    except Exception:
+                        dir_display = p.parent.name
+                    item_dict = {
+                        "iid": str(p),
+                        "name": p.name,
+                        "dir": dir_display,
+                        "pages": page_cnt,
+                        "status": "Ready"
+                    }
+                    self.pdf_items_data.append(item_dict)
                     added_count += 1
+
             if added_count:
-                total_pdfs = len(self.pdf_tree.get_children())
-                self.pdf_count_lbl.config(text=f"{total_pdfs} PDF(s) listed")
+                pdf_dirs = set(d["dir"] for d in self.pdf_items_data)
+                sorted_pdf_dirs = sorted(list(pdf_dirs), key=lambda s: (s != "(Root Directory)", s.lower()))
+                self.pdf_dir_filter_cb["values"] = [f"All Directories ({len(self.pdf_items_data)})"] + sorted_pdf_dirs
+                self._apply_pdf_filter()
+                for f_str in files:
+                    if self.pdf_tree.exists(f_str):
+                        self.pdf_tree.selection_add(f_str)
                 self.log(f"Added {added_count} external PDF file(s) to list.")
 
     def scan_books(self):
@@ -958,30 +1182,64 @@ class PDFConverterApp:
         self.current_dir = root_path
         self.folder_tree.delete(*self.folder_tree.get_children())
         self.pdf_tree.delete(*self.pdf_tree.get_children())
+        self.folder_items_data = []
+        self.pdf_items_data = []
         self.log(f"Scanning '{root_path.name}' for image book folders & PDF files...")
 
         # 1. Scan image folders & comic archives (CBR/CBZ)
         folders = folder_to_pdf.find_image_folders(root_path, recursive=True)
         archives = folder_to_pdf.find_comic_archives(root_path, recursive=True)
         self.discovered_folders = folders + archives
+        folder_dirs = set()
 
         for f in folders:
             images = folder_to_pdf.get_image_files_in_folder(f)
             pdf_path = f.parent / f"{f.name}.pdf"
             status = "Already Converted" if pdf_path.exists() else "Ready"
-            self.folder_tree.insert("", tk.END, iid=str(f), values=(f.name, f"{len(images)} imgs", status))
+            try:
+                rel = str(f.parent.relative_to(root_path))
+                dir_display = "(Root Directory)" if rel == "." else rel
+            except Exception:
+                dir_display = f.parent.name
+            folder_dirs.add(dir_display)
+            self.folder_items_data.append({
+                "iid": str(f),
+                "name": f.name,
+                "dir": dir_display,
+                "content": f"{len(images)} imgs",
+                "status": status,
+                "is_archive": False
+            })
 
         for a in archives:
             pdf_path = a.parent / f"{a.stem}.pdf"
             status = "Already Converted" if pdf_path.exists() else "Ready"
             arch_type = f"{a.suffix.upper()[1:]} Comic"
-            self.folder_tree.insert("", tk.END, iid=str(a), values=(a.name, arch_type, status))
+            try:
+                rel = str(a.parent.relative_to(root_path))
+                dir_display = "(Root Directory)" if rel == "." else rel
+            except Exception:
+                dir_display = a.parent.name
+            folder_dirs.add(dir_display)
+            self.folder_items_data.append({
+                "iid": str(a),
+                "name": a.name,
+                "dir": dir_display,
+                "content": arch_type,
+                "status": status,
+                "is_archive": True
+            })
 
-        self.folder_count_lbl.config(text=f"{len(folders)} folder(s), {len(archives)} comic archive(s) found")
+        sorted_folder_dirs = sorted(list(folder_dirs), key=lambda s: (s != "(Root Directory)", s.lower()))
+        folder_filter_options = [f"All Directories ({len(self.folder_items_data)})"] + sorted_folder_dirs
+        self.folder_dir_filter_cb["values"] = folder_filter_options
+        self.folder_dir_filter_var.set(folder_filter_options[0])
+        self._apply_folder_filter()
 
         # 2. Scan existing PDF files
         pdfs = folder_to_pdf.find_pdf_files(root_path, recursive=True)
         self.discovered_pdfs = pdfs
+        pdf_dirs = set()
 
         for p in pdfs:
             # Check if translation or 300 DPI already exists
@@ -999,9 +1257,26 @@ class PDFConverterApp:
             else:
                 status = "Ready"
             pages = translator.get_pdf_page_count(p)
-            self.pdf_tree.insert("", tk.END, iid=str(p), values=(p.name, pages, status))
+            try:
+                rel = str(p.parent.relative_to(root_path))
+                dir_display = "(Root Directory)" if rel == "." else rel
+            except Exception:
+                dir_display = p.parent.name
+            pdf_dirs.add(dir_display)
+            self.pdf_items_data.append({
+                "iid": str(p),
+                "name": p.name,
+                "dir": dir_display,
+                "pages": pages,
+                "status": status
+            })
 
-        self.pdf_count_lbl.config(text=f"{len(pdfs)} PDF(s) found")
+        sorted_pdf_dirs = sorted(list(pdf_dirs), key=lambda s: (s != "(Root Directory)", s.lower()))
+        pdf_filter_options = [f"All Directories ({len(self.pdf_items_data)})"] + sorted_pdf_dirs
+        self.pdf_dir_filter_cb["values"] = pdf_filter_options
+        self.pdf_dir_filter_var.set(pdf_filter_options[0])
+        self._apply_pdf_filter()
+
         self.log(f"Scan complete: Found {len(folders)} folder(s), {len(archives)} comic archive(s), and {len(pdfs)} PDF file(s).")
 
         # Select all in active tab
@@ -1044,7 +1319,8 @@ class PDFConverterApp:
             existing_items = []
             for item in items_to_convert:
                 stem_name = item.stem if item.is_file() else item.name
-                target_pdf = (custom_out if custom_out else item.parent) / f"{stem_name}.pdf"
+                target_dir = self._get_target_output_dir(item, custom_out)
+                target_pdf = target_dir / f"{stem_name}.pdf"
                 if target_pdf.exists():
                     existing_items.append(item.name)
 
@@ -1085,6 +1361,50 @@ class PDFConverterApp:
                 self.log("Conversion aborted: source deletion was not confirmed.")
                 return
 
+        # Check batch mode: Separate PDFs vs Combine into 1 PDF
+        batch_mode = self.batch_mode_var.get() if hasattr(self, "batch_mode_var") else "separate"
+        if batch_mode == "combine" and len(items_to_convert) > 1:
+            common_parent = items_to_convert[0].parent
+            suggested_name = common_parent.name if common_parent.name and len(common_parent.name) > 1 else items_to_convert[0].stem
+            combined_title = simpledialog.askstring(
+                "Combine Folders into 1 PDF",
+                f"Combining {len(items_to_convert)} folders into a single PDF.\n\nEnter title for the combined PDF:",
+                initialvalue=suggested_name,
+                parent=self.root
+            )
+            if not combined_title or not combined_title.strip():
+                self.log("Combined conversion cancelled (no title specified).")
+                return
+
+            combined_title = combined_title.strip()
+            if not combined_title.lower().endswith(".pdf"):
+                combined_filename = f"{combined_title}.pdf"
+            else:
+                combined_filename = combined_title
+
+            target_pdf = (custom_out if custom_out else common_parent) / combined_filename
+            if target_pdf.exists() and not overwrite:
+                c_ov = messagebox.askyesno("PDF Exists", f"'{combined_filename}' already exists.\n\nOverwrite it?", default="no")
+                if not c_ov:
+                    return
+                overwrite = True
+
+            self.cancel_event.clear()
+            self.is_processing = True
+            self.start_btn.configure(state=tk.DISABLED, text="⏳ Combining Folders...")
+            self.cancel_btn.configure(state=tk.NORMAL, text="⏹ Stop / Cancel")
+
+            self.update_current_progress(0, 1, f"Combining into {combined_filename}...")
+            self.update_overall_progress(0, 1, f"0 / 1 combined PDF")
+
+            thread = threading.Thread(
+                target=self._combine_worker_process,
+                args=(items_to_convert, target_pdf, overwrite, quality, delete_source),
+                daemon=True
+            )
+            thread.start()
+            return
+
         self.cancel_event.clear()
         self.is_processing = True
         self.start_btn.configure(state=tk.DISABLED, text="⏳ Processing Items...")
@@ -1124,10 +1444,11 @@ class PDFConverterApp:
                     self.update_current_progress(cur, tot, disp_msg)
 
                 # 1. Convert to PDF (either archive or folder)
+                item_out = self._get_target_output_dir(item, custom_out)
                 if is_archive:
                     pdf_path = folder_to_pdf.convert_cbr_to_pdf(
                         item,
-                        output_dir=custom_out,
+                        output_dir=item_out,
                         overwrite=overwrite,
                         quality=quality,
                         page_callback=on_page_progress,
@@ -1137,7 +1458,7 @@ class PDFConverterApp:
                 else:
                     pdf_path = folder_to_pdf.convert_folder_to_pdf(
                         item,
-                        output_dir=custom_out,
+                        output_dir=item_out,
                         overwrite=overwrite,
                         quality=quality,
                         page_callback=on_page_progress,
@@ -1153,7 +1474,7 @@ class PDFConverterApp:
                 if pdf_path:
                     success_count += 1
                     status_text = "Converted (Source Deleted) ✓" if (delete_source and not item.exists()) else "Converted ✓"
-                    self.root.after(0, lambda it=item, st=status_text: self.folder_tree.set(str(it), "status", st))
+                    self.root.after(0, lambda it=item, st=status_text: self._set_folder_status(str(it), st))
 
                     # 2. Optional Translation step (for image folders)
                     if enable_trans and not is_archive:
@@ -1164,7 +1485,7 @@ class PDFConverterApp:
                             self.log(f"       Inpainting & typesetting translated pages for '{folder_name}'...")
                             t_pdf, page_data = folder_to_pdf.create_translated_pdf(
                                 item,
-                                output_dir=custom_out,
+                                output_dir=item_out,
                                 overwrite=overwrite,
                                 quality=quality,
                                 src_lang=src_code,
@@ -1181,7 +1502,7 @@ class PDFConverterApp:
                                 self.log(f"    ✓ Translated PDF created: {t_pdf.name}")
 
                             if trans_mode == "both" and page_data:
-                                guide_dir = custom_out if custom_out else item.parent
+                                guide_dir = item_out
                                 md_path, txt_path = translator.save_translation_guide(folder_name, page_data, guide_dir)
                                 self.log(f"    ✓ Translation companion guide saved: {md_path.name}")
 
@@ -1211,12 +1532,12 @@ class PDFConverterApp:
                                 cancelled = True
                                 break
 
-                            guide_dir = custom_out if custom_out else item.parent
+                            guide_dir = item_out
                             md_path, txt_path = translator.save_translation_guide(folder_name, page_translations, guide_dir)
                             self.log(f"    ✓ Translation companion guide saved: {md_path.name}")
 
                 else:
-                    self.root.after(0, lambda it=item: self.folder_tree.set(str(it), "status", "Skipped / Error"))
+                    self.root.after(0, lambda it=item: self._set_folder_status(str(it), "Skipped / Error"))
 
                 self.update_overall_progress(idx, total, f"{idx} / {total} items completed")
 
@@ -1231,6 +1552,57 @@ class PDFConverterApp:
                 self.update_overall_progress(total, total, f"Finished! {success_count}/{total} books created.")
                 self.log(f"Done! Successfully processed {success_count}/{total} book item(s).")
                 self.root.after(0, lambda: self._on_processing_complete(cancelled=False))
+
+    def start_processing_separate(self):
+        """Forces batch mode to separate (1 PDF per folder) and runs conversion."""
+        if hasattr(self, "batch_mode_var"):
+            self.batch_mode_var.set("separate")
+            self._update_action_button_text()
+            self._save_settings()
+        self.start_processing()
+
+    def start_processing_combine(self):
+        """Forces batch mode to combine into 1 PDF and runs conversion."""
+        if hasattr(self, "batch_mode_var"):
+            self.batch_mode_var.set("combine")
+            self._update_action_button_text()
+            self._save_settings()
+        self.start_processing()
+
+    def _combine_worker_process(self, items, target_pdf, overwrite, quality, delete_source):
+        self.log(f"📚 Starting combination of {len(items)} folders into single PDF: '{target_pdf.name}'...")
+        cancelled = False
+        try:
+            def on_page_progress(cur, tot, msg):
+                self.update_current_progress(cur, tot, msg)
+                self.update_overall_progress(cur, tot, f"Pages: {cur}/{tot}")
+
+            pdf_path = folder_to_pdf.convert_multiple_folders_to_single_pdf(
+                items,
+                target_pdf,
+                overwrite=overwrite,
+                quality=quality,
+                page_callback=on_page_progress,
+                cancel_event=self.cancel_event,
+                delete_source=delete_source
+            )
+            if self.cancel_event.is_set():
+                cancelled = True
+                self.log(f"Combination cancelled by user.")
+            elif pdf_path and pdf_path.exists():
+                self.log(f"✓ Successfully combined {len(items)} folders into: {pdf_path.name}")
+                self.update_overall_progress(1, 1, f"Combined PDF Created: {pdf_path.name}")
+                for it in items:
+                    self.root.after(0, lambda itm=it: self._set_folder_status(str(itm), "Combined ✓"))
+            else:
+                self.log(f"Failed to create combined PDF.")
+        except Exception as e:
+            self.log(f"Error creating combined PDF: {e}")
+        finally:
+            self.is_processing = False
+            self.root.after(0, lambda: self.start_btn.configure(state=tk.NORMAL))
+            self.root.after(0, lambda: self.cancel_btn.configure(state=tk.DISABLED, text="⏹ Stop / Cancel"))
+            self.root.after(0, self._update_action_button_text)
 
     def _start_pdf_translation(self):
         selected_ids = self.pdf_tree.selection()
@@ -1254,7 +1626,8 @@ class PDFConverterApp:
         if not overwrite:
             existing_items = []
             for p in pdfs_to_translate:
-                target_pdf = (custom_out if custom_out else p.parent) / f"{p.stem} [English Translated].pdf"
+                target_dir = self._get_target_output_dir(p, custom_out)
+                target_pdf = target_dir / f"{p.stem} [English Translated].pdf"
                 if target_pdf.exists():
                     existing_items.append(p.name)
 
@@ -1318,9 +1691,10 @@ class PDFConverterApp:
                     self.update_current_progress(cur, tot, disp_msg)
 
                 try:
+                    item_out = self._get_target_output_dir(pdf_p, custom_out)
                     out_pdf, guide_data = translator.translate_pdf_file(
                         pdf_p,
-                        output_dir=custom_out,
+                        output_dir=item_out,
                         overwrite=overwrite,
                         quality=quality,
                         mode=trans_mode,
@@ -1338,19 +1712,19 @@ class PDFConverterApp:
 
                     if out_pdf or (trans_mode == "guide" and guide_data):
                         success_count += 1
-                        self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", "Translated ✓"))
+                        self.root.after(0, lambda p=pdf_p: self._set_pdf_status(str(p), "Translated ✓"))
                         if out_pdf:
                             size_str = folder_to_pdf.format_size(out_pdf.stat().st_size)
                             self.log(f"    ✓ Translated PDF saved: '{out_pdf.name}' ({size_str})")
                         if trans_mode in ("guide", "both"):
                             self.log(f"    ✓ Translation companion guide saved for '{pdf_name}'")
                     else:
-                        self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", "Skipped"))
+                        self.root.after(0, lambda p=pdf_p: self._set_pdf_status(str(p), "Skipped"))
                         self.log(f"    [-] Skipped '{pdf_name}' (already exists or no pages)")
 
                 except Exception as e:
                     self.log(f"    [!] Error translating '{pdf_name}': {e}")
-                    self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", "Error"))
+                    self.root.after(0, lambda p=pdf_p: self._set_pdf_status(str(p), "Error"))
 
                 self.update_overall_progress(idx, total, f"{idx} / {total} PDFs completed")
 
@@ -1386,7 +1760,8 @@ class PDFConverterApp:
         if not overwrite:
             already_300_items = []
             for p in pdfs_to_process:
-                target_pdf = (custom_out if custom_out else p.parent) / f"{p.stem} [{target_dpi} DPI].pdf"
+                target_dir = self._get_target_output_dir(p, custom_out)
+                target_pdf = target_dir / f"{p.stem} [{target_dpi} DPI].pdf"
                 if target_pdf.exists():
                     already_300_items.append((p.name, f"[{target_dpi} DPI] file already exists"))
                 else:
@@ -1474,12 +1849,12 @@ class PDFConverterApp:
                 self.update_overall_progress(idx - 1, total, f"PDF {idx} of {total}: '{pdf_name}'")
 
                 # Pre-check if not overwrite
+                out_dir = self._get_target_output_dir(pdf_p, custom_out)
                 if not overwrite:
-                    out_dir = Path(custom_out).resolve() if custom_out else pdf_p.parent
                     out_pdf_path = out_dir / f"{pdf_p.stem} [{target_dpi} DPI].pdf"
                     if out_pdf_path.exists():
                         success_count += 1
-                        self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", f"{target_dpi} DPI (Exists) ✓"))
+                        self.root.after(0, lambda p=pdf_p: self._set_pdf_status(str(p), f"{target_dpi} DPI (Exists) ✓"))
                         self.log(f"    [-] Skipped '{pdf_name}': High-res PDF already exists ('{out_pdf_path.name}')")
                         self.update_overall_progress(idx, total, f"{idx} / {total} PDFs completed")
                         continue
@@ -1487,7 +1862,7 @@ class PDFConverterApp:
                     already_300, reason = folder_to_pdf.is_pdf_already_300_dpi(pdf_p, threshold_dpi=target_dpi - 5)
                     if already_300:
                         success_count += 1
-                        self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", f"Already {target_dpi} DPI ✓"))
+                        self.root.after(0, lambda p=pdf_p: self._set_pdf_status(str(p), f"Already {target_dpi} DPI ✓"))
                         self.log(f"    [-] Skipped '{pdf_name}': Already {target_dpi} DPI ({reason})")
                         self.update_overall_progress(idx, total, f"{idx} / {total} PDFs completed")
                         continue
@@ -1499,7 +1874,7 @@ class PDFConverterApp:
                 try:
                     out_pdf = folder_to_pdf.convert_pdf_to_high_dpi(
                         pdf_p,
-                        output_dir=custom_out,
+                        output_dir=out_dir,
                         target_dpi=target_dpi,
                         quality=quality,
                         overwrite=overwrite,
@@ -1515,18 +1890,18 @@ class PDFConverterApp:
                     if out_pdf:
                         success_count += 1
                         st = f"{target_dpi} DPI (Original Deleted) ✓" if (delete_orig and not pdf_p.exists()) else f"{target_dpi} DPI ✓"
-                        self.root.after(0, lambda p=pdf_p, s=st: self.pdf_tree.set(str(p), "status", s))
+                        self.root.after(0, lambda p=pdf_p, s=st: self._set_pdf_status(str(p), s))
                         size_str = folder_to_pdf.format_size(out_pdf.stat().st_size)
                         self.log(f"    ✓ High-Res PDF created: '{out_pdf.name}' ({size_str})")
                         if delete_orig and not pdf_p.exists():
                             self.log(f"    🗑 Original PDF moved to Recycle Bin: '{pdf_name}'")
                     else:
-                        self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", "Failed ✗"))
+                        self.root.after(0, lambda p=pdf_p: self._set_pdf_status(str(p), "Failed ✗"))
                         self.log(f"    [!] Failed to re-render '{pdf_name}' at {target_dpi} DPI")
 
                 except Exception as e:
                     self.log(f"    [!] Error re-rendering '{pdf_name}': {e}")
-                    self.root.after(0, lambda p=pdf_p: self.pdf_tree.set(str(p), "status", "Error ✗"))
+                    self.root.after(0, lambda p=pdf_p: self._set_pdf_status(str(p), "Error ✗"))
 
                 self.update_overall_progress(idx, total, f"{idx} / {total} PDFs completed")
 
@@ -1547,11 +1922,8 @@ class PDFConverterApp:
         self.cancel_event.clear()
         self.cancel_btn.configure(state=tk.DISABLED, text="⏹ Stop / Cancel")
         self.rerender_300_btn.configure(state=tk.NORMAL, text="✨ Convert to 300 DPI PDF")
-        tab_idx = self.left_notebook.index(self.left_notebook.select())
-        if tab_idx == 0:
-            self.start_btn.configure(state=tk.NORMAL, text="🚀 Convert Selected Folders & CBRs to PDF")
-        else:
-            self.start_btn.configure(state=tk.NORMAL, text="🌐 Translate Selected PDF Files")
+        self.start_btn.configure(state=tk.NORMAL)
+        self._update_action_button_text()
         if cancelled:
             messagebox.showwarning("Cancelled", "Operation was cancelled by user. Partial temporary files were discarded cleanly.")
         else:
@@ -1643,6 +2015,271 @@ class PDFConverterApp:
 
         self.log(f"Deleted {deleted}/{len(paths)} item(s).")
         self.scan_books()
+
+    # ----------------------------------------------------
+    # Reader, Book Editor & Photoshop Integration
+    # ----------------------------------------------------
+    def open_selected_folder_in_reader(self):
+        sel = self.folder_tree.selection()
+        if not sel:
+            messagebox.showinfo("Read Book", "Please select a folder or comic archive to read.")
+            return
+        p = Path(sel[0])
+        if p.exists():
+            from reader import ComicReaderWindow
+            reader_win = ComicReaderWindow(self.root, p, dark_mode=self.dark_mode)
+            reader_win.focus_set()
+
+    def open_selected_pdf_in_reader(self):
+        sel = self.pdf_tree.selection()
+        if not sel:
+            messagebox.showinfo("Read Book", "Please select a PDF file to read.")
+            return
+        p = Path(sel[0])
+        if p.exists():
+            from reader import ComicReaderWindow
+            reader_win = ComicReaderWindow(self.root, p, dark_mode=self.dark_mode)
+            reader_win.focus_set()
+
+    def register_windows_reader(self):
+        """Registers 'Open in Artbook & Comic Reader' in Windows Explorer right-click and 'Open With'."""
+        reg_script = SCRIPT_DIR / "register_windows_reader.bat"
+        if reg_script.is_file():
+            try:
+                subprocess.Popen(["cmd.exe", "/c", str(reg_script)], creationflags=subprocess.CREATE_NEW_CONSOLE)
+                self.log("Launched Windows Reader registration helper script.")
+            except Exception as err:
+                messagebox.showerror("Registration Error", f"Failed to run registration: {err}")
+        else:
+            messagebox.showerror("File Not Found", f"Registration script not found:\n{reg_script}")
+
+    def open_selected_folder_in_editor(self):
+        sel = self.folder_tree.selection()
+        if not sel:
+            messagebox.showinfo("Edit Book", "Please select a folder or comic archive to rearrange.")
+            return
+        p = Path(sel[0])
+        if p.exists():
+            from book_editor import BookEditorWindow
+            editor_win = BookEditorWindow(
+                self.root, p, dark_mode=self.dark_mode,
+                on_save_callback=lambda target: self.scan_books()
+            )
+            editor_win.focus_set()
+
+    def open_selected_pdf_in_editor(self):
+        sel = self.pdf_tree.selection()
+        if not sel:
+            messagebox.showinfo("Edit Book", "Please select a PDF file to rearrange pages.")
+            return
+        p = Path(sel[0])
+        if p.exists():
+            from book_editor import BookEditorWindow
+            editor_win = BookEditorWindow(
+                self.root, p, dark_mode=self.dark_mode,
+                on_save_callback=lambda target: self.scan_books()
+            )
+            editor_win.focus_set()
+
+    def open_selected_pdf_in_photoshop(self):
+        sel = self.pdf_tree.selection()
+        if not sel:
+            messagebox.showinfo("Photoshop Export", "Please select a PDF file to open in Photoshop.")
+            return
+        p = Path(sel[0])
+        if p.exists():
+            try:
+                temp_pdf = dnd_helper.export_page_as_single_pdf(
+                    (p, 0), page_number=1, book_title=p.stem
+                )
+                opened = dnd_helper.open_pdf_in_photoshop(temp_pdf)
+                if opened:
+                    self.log(f"🎨 Opened Page 1 of '{p.name}' in Photoshop as PDF.")
+                else:
+                    self.log(f"Exported Page 1 to: {temp_pdf}")
+            except Exception as err:
+                messagebox.showerror("Photoshop Error", str(err))
+
+    def separate_loose_files(self, folder_path: Path):
+        """Moves loose images in folder_path into a dedicated subfolder so they don't mix with subdirectories."""
+        loose_images = folder_to_pdf.get_image_files_in_folder(folder_path)
+        if not loose_images:
+            messagebox.showinfo("No Loose Images", f"No loose image files found directly inside:\n{folder_path.name}")
+            return
+
+        subfolder_name = simpledialog.askstring(
+            "Separate Loose Files",
+            f"Found {len(loose_images)} loose image file(s) in '{folder_path.name}'.\n\n"
+            "Enter name for the new subfolder to contain these loose files:",
+            initialvalue="Loose Scans",
+            parent=self.root
+        )
+        if not subfolder_name or not subfolder_name.strip():
+            return
+
+        target_subfolder = (folder_path / subfolder_name.strip()).resolve()
+        try:
+            target_subfolder.mkdir(parents=True, exist_ok=True)
+            moved_count = 0
+            for img in loose_images:
+                dest = target_subfolder / img.name
+                if not dest.exists():
+                    shutil.move(str(img), str(dest))
+                    moved_count += 1
+            self.log(f"Separated {moved_count} loose image file(s) into subfolder: '{target_subfolder.name}'")
+            messagebox.showinfo(
+                "Files Separated",
+                f"Successfully moved {moved_count} loose image(s) into:\n{target_subfolder}"
+            )
+            self.scan_books()
+        except Exception as e:
+            messagebox.showerror("Error Moving Files", f"Failed to move loose files:\n{e}")
+
+    def move_selected_to_subfolder(self):
+        """Moves selected folders or files into a new or chosen subfolder."""
+        tab_idx = self.left_notebook.index(self.left_notebook.select())
+        tree = self.folder_tree if tab_idx == 0 else self.pdf_tree
+        selected_iids = tree.selection()
+        if not selected_iids:
+            messagebox.showwarning("No Items Selected", "Please select one or more items to move into a directory.")
+            return
+
+        target_dir_name = simpledialog.askstring(
+            "Move Selected to Directory",
+            f"Enter name or relative path for target subfolder (under current workspace):\n\n"
+            f"Moving {len(selected_iids)} selected item(s).",
+            initialvalue="Category",
+            parent=self.root
+        )
+        if not target_dir_name or not target_dir_name.strip():
+            return
+
+        dest_dir = (self.current_dir / target_dir_name.strip()).resolve()
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            moved = 0
+            skipped = 0
+            for iid in selected_iids:
+                src = Path(iid).resolve()
+                if src.exists():
+                    if src == dest_dir or (src.is_dir() and dest_dir.is_relative_to(src)):
+                        skipped += 1
+                        continue
+                    dest = dest_dir / src.name
+                    if not dest.exists():
+                        shutil.move(str(src), str(dest))
+                        moved += 1
+                    else:
+                        skipped += 1
+            msg = f"Moved {moved} item(s) to '{dest_dir.name}'."
+            if skipped:
+                msg += f" ({skipped} skipped due to existing name or parent conflict.)"
+            self.log(msg)
+            self.scan_books()
+        except Exception as e:
+            messagebox.showerror("Move Failed", f"Failed to move items:\n{e}")
+
+    def _show_folder_context_menu(self, event):
+        iid = self.folder_tree.identify_row(event.y)
+        if iid:
+            current_selection = self.folder_tree.selection()
+            if iid not in current_selection:
+                self.folder_tree.selection_set(iid)
+
+            menu = tk.Menu(self.root, tearoff=0)
+            menu.add_command(label="🚀 Convert Selected to Separate PDFs", command=self.start_processing_separate)
+            menu.add_command(label="📚 Combine Selected into 1 PDF...", command=self.start_processing_combine)
+            menu.add_separator()
+            menu.add_command(label="📖 Open in Reader", command=self.open_selected_folder_in_reader)
+            menu.add_command(label="✏️ Rearrange Pages & Cover", command=self.open_selected_folder_in_editor)
+            menu.add_separator()
+
+            folder_p = Path(iid)
+            if folder_p.is_dir():
+                loose = folder_to_pdf.get_image_files_in_folder(folder_p)
+                if loose:
+                    menu.add_command(
+                        label=f"📂 Separate {len(loose)} Loose Images into Subfolder...",
+                        command=lambda p=folder_p: self.separate_loose_files(p)
+                    )
+            menu.add_command(label="📁 Move Selected to Subfolder...", command=self.move_selected_to_subfolder)
+            menu.add_separator()
+
+            def _open_folder():
+                p = Path(iid)
+                target = p.parent if p.is_file() else p
+                if target.exists():
+                    os.startfile(target)
+                else:
+                    messagebox.showwarning("Item Not Found", f"Folder or file does not exist on disk:\n{target}")
+            menu.add_command(label="📂 Show in File Explorer", command=_open_folder)
+            menu.add_command(label="🗑 Move to Recycle Bin...", command=self.delete_selected_folders)
+            menu.tk_popup(event.x_root, event.y_root)
+
+    def _show_pdf_context_menu(self, event):
+        iid = self.pdf_tree.identify_row(event.y)
+        if iid:
+            current_selection = self.pdf_tree.selection()
+            if iid not in current_selection:
+                self.pdf_tree.selection_set(iid)
+            menu = tk.Menu(self.root, tearoff=0)
+            menu.add_command(label="📖 Open in Reader", command=self.open_selected_pdf_in_reader)
+            menu.add_command(label="✏️ Rearrange Pages & Cover", command=self.open_selected_pdf_in_editor)
+            menu.add_command(label="🎨 Open Page 1 in Photoshop (PDF)", command=self.open_selected_pdf_in_photoshop)
+            menu.add_separator()
+            menu.add_command(label="📁 Move Selected to Subfolder...", command=self.move_selected_to_subfolder)
+            menu.add_separator()
+            def _open_pdf_folder():
+                p = Path(iid)
+                target = p.parent if p.is_file() else p
+                if target.exists():
+                    os.startfile(target)
+                else:
+                    messagebox.showwarning("Item Not Found", f"Folder or file does not exist on disk:\n{target}")
+            menu.add_command(label="📂 Show in File Explorer", command=_open_pdf_folder)
+            menu.add_command(label="🗑 Move to Recycle Bin...", command=self.delete_selected_pdfs)
+            menu.tk_popup(event.x_root, event.y_root)
+
+    def _on_main_window_files_dropped(self, file_paths: list[str]):
+        """Handles files dropped from Windows File Explorer onto the main GUI."""
+        added_pdfs = []
+        for p_str in file_paths:
+            p = Path(p_str)
+            if p.is_file() and p.suffix.lower() == ".pdf":
+                if not any(item["iid"] == str(p) for item in self.pdf_items_data):
+                    page_cnt = translator.get_pdf_page_count(p) if hasattr(translator, "get_pdf_page_count") else "PDF"
+                    try:
+                        rel = str(p.parent.relative_to(self.current_dir))
+                        dir_display = "(Root Directory)" if rel == "." else rel
+                    except Exception:
+                        dir_display = p.parent.name
+                    item_dict = {
+                        "iid": str(p),
+                        "name": p.name,
+                        "dir": dir_display,
+                        "pages": page_cnt,
+                        "status": "Ready"
+                    }
+                    self.pdf_items_data.append(item_dict)
+                    added_pdfs.append(p)
+            elif p.is_dir():
+                self.current_dir = p
+                self.dir_entry.delete(0, tk.END)
+                self.dir_entry.insert(0, str(self.current_dir))
+                self._save_settings()
+                self.scan_books()
+                return
+
+        if added_pdfs:
+            pdf_dirs = set(d["dir"] for d in self.pdf_items_data)
+            sorted_pdf_dirs = sorted(list(pdf_dirs), key=lambda s: (s != "(Root Directory)", s.lower()))
+            self.pdf_dir_filter_cb["values"] = [f"All Directories ({len(self.pdf_items_data)})"] + sorted_pdf_dirs
+            self._apply_pdf_filter()
+            for p in added_pdfs:
+                if self.pdf_tree.exists(str(p)):
+                    self.pdf_tree.selection_add(str(p))
+            self.left_notebook.select(1)
+            self.log(f"📥 Dropped {len(added_pdfs)} PDF(s) into library.")
 
     def open_duplicate_manager(self):
         if self.active_dupe_window and hasattr(self.active_dupe_window, "top") and self.active_dupe_window.top.winfo_exists():

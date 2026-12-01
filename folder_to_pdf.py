@@ -468,17 +468,45 @@ def safe_delete_path(target: Path, to_trash: bool = True) -> tuple[bool, str]:
         return False, f"Deletion failed for '{Path(target).name}': {e}"
 
 
-def delete_source_folder(folder: Path, to_trash: bool = True) -> bool:
+def delete_source_folder(folder: Path, converted_images: list[Path] | None = None, to_trash: bool = True) -> bool:
     """
-    Safely removes a source image folder after verified PDF creation.
-    Guards against accidental deletion of root or protected workspace directories.
+    Safely removes converted images and source folders after verified PDF creation.
+    CRITICAL SUBFOLDER PRESERVATION GUARD:
+    If the folder contains any subdirectories (such as other chapters, volumes, or books),
+    this function will NEVER delete the folder itself or its subdirectories.
+    Instead, it will safely delete only the converted image files directly inside this folder,
+    preserving all nested subfolders and their contents.
+    The folder itself is only deleted if it contains no remaining subdirectories or other files.
     """
-    success, msg = safe_delete_path(folder, to_trash=to_trash)
-    if success:
-        print(f"  [✓] Source folder {msg}")
+    folder = Path(folder).resolve()
+    if not folder.exists() or not folder.is_dir():
+        return False
+
+    # Check if folder contains any subdirectories
+    try:
+        has_subdirs = any(entry.is_dir() for entry in folder.iterdir())
+    except Exception:
+        has_subdirs = False
+
+    if has_subdirs:
+        # Protect subdirectories! Delete only the direct converted images
+        images_to_delete = converted_images if converted_images else get_image_files_in_folder(folder)
+        deleted_count = 0
+        for img in images_to_delete:
+            if img.exists() and img.is_file():
+                s, _ = safe_delete_path(img, to_trash=to_trash)
+                if s:
+                    deleted_count += 1
+        print(f"  [✓] Safely removed {deleted_count} source image(s); preserved folder '{folder.name}' and all subfolders.")
+        return True
     else:
-        print(f"  [!] {msg}")
-    return success
+        # No subdirectories: safe to delete the folder
+        success, msg = safe_delete_path(folder, to_trash=to_trash)
+        if success:
+            print(f"  [✓] Source folder {msg}")
+        else:
+            print(f"  [!] {msg}")
+        return success
 
 
 def normalize_book_stem(stem: str) -> str:
@@ -778,7 +806,7 @@ def convert_folder_to_pdf(
             # Post-conversion verification & optional folder deletion
             if delete_source:
                 if verify_pdf(pdf_path, expected_pages=total_images):
-                    delete_source_folder(folder)
+                    delete_source_folder(folder, converted_images=image_paths)
                 else:
                     print(f"  [!] Verification failed for '{pdf_path.name}'. Preserving source folder '{folder.name}'.")
 
@@ -868,7 +896,7 @@ def convert_folder_to_pdf(
         # Post-conversion verification & optional folder deletion
         if delete_source:
             if verify_pdf(pdf_path, expected_pages=len(valid_imgs)):
-                delete_source_folder(folder)
+                delete_source_folder(folder, converted_images=image_paths)
             else:
                 print(f"  [!] Verification failed for '{pdf_path.name}'. Preserving source folder '{folder.name}'.")
 
@@ -879,6 +907,146 @@ def convert_folder_to_pdf(
         if pdf_path.exists():
             try:
                 pdf_path.unlink()
+            except Exception:
+                pass
+        return None
+
+
+def convert_multiple_folders_to_single_pdf(
+    folders: list[Path],
+    output_pdf_path: Path,
+    overwrite: bool = False,
+    quality: int = 100,
+    page_callback=None,
+    cancel_event: threading.Event | None = None,
+    delete_source: bool = False
+) -> Path | None:
+    """
+    Combines all images from multiple folders in natural alphanumeric order into a single unified PDF.
+    """
+    if cancel_event and cancel_event.is_set():
+        return None
+
+    all_images = []
+    folder_map = []
+    for f in folders:
+        f = Path(f).resolve()
+        if f.is_dir():
+            imgs = get_image_files_in_folder(f)
+            if imgs:
+                all_images.extend(imgs)
+                folder_map.append((f, imgs))
+
+    total_images = len(all_images)
+    if total_images == 0:
+        print("[-] Skipped: No images found across selected folders.")
+        return None
+
+    output_pdf_path = Path(output_pdf_path).resolve()
+    output_pdf_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if output_pdf_path.exists() and not overwrite:
+        print(f"[-] Skipped: Combined PDF already exists ('{output_pdf_path.name}').")
+        return output_pdf_path
+
+    print(f"\n[+] Combining {len(folders)} folders ({total_images} total images) into '{output_pdf_path.name}'...")
+    start_time = time.time()
+
+    if page_callback:
+        page_callback(0, total_images, f"Preparing combined PDF: {output_pdf_path.name}")
+    else:
+        print_cli_progress_bar(0, total_images, prefix="Preparing: ")
+
+    # Strategy 1: img2pdf
+    if HAS_IMG2PDF:
+        if cancel_event and cancel_event.is_set():
+            return None
+        try:
+            if page_callback:
+                page_callback(int(total_images * 0.5), total_images, f"Embedding {total_images} images losslessly via img2pdf...")
+            with open(output_pdf_path, 'wb') as fp:
+                fp.write(img2pdf.convert([str(p) for p in all_images]))
+
+            elapsed = time.time() - start_time
+            size_str = format_size(output_pdf_path.stat().st_size)
+            if page_callback:
+                page_callback(total_images, total_images, f"Completed: {output_pdf_path.name}")
+            print(f"    ✓ Lossless Combined PDF created via img2pdf in {elapsed:.1f}s: {output_pdf_path.name} ({size_str})")
+
+            if delete_source:
+                if verify_pdf(output_pdf_path, expected_pages=total_images):
+                    for f, imgs in folder_map:
+                        delete_source_folder(f, converted_images=imgs)
+            return output_pdf_path
+        except Exception:
+            pass
+
+    # Strategy 2: Pillow fallback
+    try:
+        if cancel_event and cancel_event.is_set():
+            return None
+
+        valid_imgs = []
+        for idx, p in enumerate(all_images, 1):
+            if cancel_event and cancel_event.is_set():
+                for im in valid_imgs:
+                    im.close()
+                if output_pdf_path.exists():
+                    try:
+                        output_pdf_path.unlink()
+                    except Exception:
+                        pass
+                return None
+
+            if page_callback:
+                page_callback(idx, total_images, f"Page {idx}/{total_images}: {p.name}")
+            else:
+                print_cli_progress_bar(idx, total_images, prefix="Converting: ", suffix=p.name[:20])
+
+            im = prepare_pillow_image(p)
+            if im is not None:
+                valid_imgs.append(im)
+
+        if not valid_imgs:
+            return None
+
+        first_img = valid_imgs[0]
+        remaining = valid_imgs[1:] if len(valid_imgs) > 1 else []
+
+        save_kwargs = {
+            "format": "PDF",
+            "save_all": True,
+            "append_images": remaining,
+            "resolution": 100.0,
+            "subsampling": 0
+        }
+        if quality < 100:
+            save_kwargs["quality"] = quality
+
+        first_img.save(output_pdf_path, **save_kwargs)
+
+        for im in valid_imgs:
+            try:
+                im.close()
+            except Exception:
+                pass
+
+        elapsed = time.time() - start_time
+        size_str = format_size(output_pdf_path.stat().st_size)
+        if page_callback:
+            page_callback(total_images, total_images, f"Saved ({size_str})")
+
+        if delete_source:
+            if verify_pdf(output_pdf_path, expected_pages=len(valid_imgs)):
+                for f, imgs in folder_map:
+                    delete_source_folder(f, converted_images=imgs)
+
+        return output_pdf_path
+    except Exception as e:
+        print(f"\n    [!] Error combining folders into '{output_pdf_path.name}': {e}")
+        if output_pdf_path.exists():
+            try:
+                output_pdf_path.unlink()
             except Exception:
                 pass
         return None
@@ -1379,7 +1547,9 @@ def process_batch(
     output_dir: Path | None = None,
     overwrite: bool = False,
     delete_source: bool = False,
-    cancel_event: threading.Event | None = None
+    cancel_event: threading.Event | None = None,
+    preserve_dir_structure: bool = False,
+    root_dir: Path | None = None
 ):
     """Processes a list of folders, showing progress bars and a summary."""
     if not folders:
@@ -1389,7 +1559,7 @@ def process_batch(
     # Check for already-converted books
     existing_pdfs = []
     for f in folders:
-        target_dir = output_dir.resolve() if output_dir else f.parent
+        target_dir = resolve_output_dir(f, output_dir, preserve_dir_structure, root_dir)
         pdf_path = target_dir / f"{f.name}.pdf"
         if pdf_path.exists():
             existing_pdfs.append((f, pdf_path))
@@ -1451,9 +1621,10 @@ def process_batch(
             print("\n[!] Batch processing cancelled by user.")
             break
         print(f"\n--- Book [{idx}/{len(folders)}]: {folder.name} ---")
+        target_out = resolve_output_dir(folder, output_dir, preserve_dir_structure, root_dir)
         result = convert_folder_to_pdf(
             folder,
-            output_dir=output_dir,
+            output_dir=target_out,
             overwrite=overwrite,
             cancel_event=cancel_event,
             delete_source=delete_source
@@ -1465,6 +1636,19 @@ def process_batch(
     print("\n" + "=" * 65)
     print(f"Conversion Complete! Successfully created {converted_count}/{len(folders)} PDF(s) in {total_elapsed:.1f}s.")
     print("=" * 65)
+
+
+def resolve_output_dir(item: Path, base_output: Path | None, preserve_structure: bool = False, root_dir: Path | None = None) -> Path:
+    """Resolves output directory for an item, optionally mirroring subfolder structure."""
+    if not base_output:
+        return item.parent
+    if preserve_structure and root_dir:
+        try:
+            rel = item.parent.relative_to(root_dir)
+            return (base_output / rel).resolve()
+        except Exception:
+            pass
+    return Path(base_output).resolve()
 
 
 def main():
@@ -1479,6 +1663,11 @@ def main():
     parser.add_argument(
         "-o", "--output",
         help="Custom output directory to save PDFs (default: saved alongside each folder)."
+    )
+    parser.add_argument(
+        "--preserve-dir-structure",
+        action="store_true",
+        help="Replicate source subfolder directory hierarchy under the custom output directory."
     )
     parser.add_argument(
         "-r", "--recursive",
@@ -1662,9 +1851,10 @@ def main():
                 print(f"\n--- Archive [{idx}/{len(archive_targets)}]: {arch_p.name} ---")
                 def on_arch_prog(cur, tot, msg):
                     print_cli_progress_bar(cur, tot, prefix="Page: ", suffix=msg[:30])
+                target_out = resolve_output_dir(arch_p, output_dir, args.preserve_dir_structure, Path.cwd())
                 convert_cbr_to_pdf(
                     arch_p,
-                    output_dir=output_dir,
+                    output_dir=target_out,
                     overwrite=args.overwrite,
                     quality=args.quality,
                     page_callback=on_arch_prog,
@@ -1682,7 +1872,7 @@ def main():
                 if not args.overwrite:
                     already_300 = []
                     for p in pdf_targets:
-                        target_p = (output_dir if output_dir else p.parent) / f"{p.stem} [{target_dpi} DPI].pdf"
+                        target_p = resolve_output_dir(p, output_dir, args.preserve_dir_structure, Path.cwd()) / f"{p.stem} [{target_dpi} DPI].pdf"
                         if target_p.exists():
                             already_300.append((p, f"[{target_dpi} DPI] output already exists"))
                         else:
@@ -1719,9 +1909,10 @@ def main():
                     print(f"\n--- PDF [{idx}/{len(pdf_targets)}]: {pdf_p.name} ---")
                     def on_pdf_hi_prog(cur, tot, msg):
                         print_cli_progress_bar(cur, tot, prefix=f"Page ({target_dpi} DPI): ", suffix=msg[:30])
+                    target_out = resolve_output_dir(pdf_p, output_dir, args.preserve_dir_structure, Path.cwd())
                     convert_pdf_to_high_dpi(
                         pdf_p,
-                        output_dir=output_dir,
+                        output_dir=target_out,
                         target_dpi=target_dpi,
                         quality=args.quality,
                         overwrite=args.overwrite,
@@ -1735,10 +1926,11 @@ def main():
                     print(f"\n--- PDF [{idx}/{len(pdf_targets)}]: {pdf_p.name} ---")
                     def on_pdf_prog(cur, tot, msg):
                         print_cli_progress_bar(cur, tot, prefix="Page: ", suffix=msg[:30])
+                    target_out = resolve_output_dir(pdf_p, output_dir, args.preserve_dir_structure, Path.cwd())
                     try:
                         out_pdf, guide_data = translator.translate_pdf_file(
                             pdf_p,
-                            output_dir=output_dir,
+                            output_dir=target_out,
                             overwrite=args.overwrite,
                             quality=args.quality,
                             mode=args.translate_mode,
@@ -1757,9 +1949,10 @@ def main():
         if folder_targets:
             for idx, f in enumerate(folder_targets, 1):
                 print(f"\n--- Book [{idx}/{len(folder_targets)}]: {f.name} ---")
+                target_out = resolve_output_dir(f, output_dir, args.preserve_dir_structure, Path.cwd())
                 convert_folder_to_pdf(
                     f,
-                    output_dir=output_dir,
+                    output_dir=target_out,
                     overwrite=args.overwrite,
                     quality=args.quality,
                     delete_source=delete_source
@@ -1767,7 +1960,7 @@ def main():
                 if args.translate:
                     create_translated_pdf(
                         f,
-                        output_dir=output_dir,
+                        output_dir=target_out,
                         overwrite=args.overwrite,
                         quality=args.quality,
                         src_lang=args.src_lang,
@@ -1781,7 +1974,14 @@ def main():
     # Case 2: --all or --recursive flag specified without inputs
     elif args.all or args.recursive:
         folders = find_image_folders(Path.cwd(), recursive=args.recursive)
-        process_batch(folders, output_dir=output_dir, overwrite=args.overwrite, delete_source=delete_source)
+        process_batch(
+            folders,
+            output_dir=output_dir,
+            overwrite=args.overwrite,
+            delete_source=delete_source,
+            preserve_dir_structure=args.preserve_dir_structure,
+            root_dir=Path.cwd()
+        )
 
     # Case 3: No arguments -> Run interactive menu
     else:

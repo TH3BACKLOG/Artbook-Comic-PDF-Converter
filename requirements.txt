@@ -10,6 +10,18 @@ img2pdf>=0.5.0
 # Safe File Deletion via Windows Recycle Bin
 send2trash>=1.8.0
 
+# 7-Zip / CB7 Archive Extraction Support
+py7zr>=1.0.0
+
+# Windows Drag-and-Drop Integration (64-bit safe)
+windnd>=1.0.7
+
+# Offline Text-to-Speech Narration
+pyttsx3>=2.90
+
+# Optional AI Page Upscaling (ONNX Runtime)
+onnxruntime>=1.16.0
+
 # Optional Scanlation & Japanese Translation Engines
 # Run 'pip install easyocr' to enable automatic speech bubble text detection
 easyocr>=1.7.0
