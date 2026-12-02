@@ -4,27 +4,29 @@ Artbook & Comic Reader (Sumatra PDF alternative) for Artbook & Comic PDF Convert
 
 Features:
 1. Fast, high-fidelity PDF and comic archive reader powered by pypdfium2 and Pillow.
-2. Single Page & Double Page Spread reading modes (with Manga Right-to-Left and Western Left-to-Right).
-3. Dynamic Zoom: Fit Window, Fit Width, Fit Height, 1:1, or smooth zoom.
-4. Drag-and-Drop to Photoshop & Clip Studio Paint: Drag the page canvas directly into Photoshop
-   (automatically exported as a single-page PDF on the fly).
-5. Quick Navigation: Keyboard shortcuts (Arrows, Space, PageUp/Down, F for fullscreen),
-   bottom scrub bar slider, and collapsible thumbnail sidebar drawer.
-6. Direct Edit Link: One click to launch the Visual Page Rearranger & Book Editor.
+2. Single Page & Double Page Spread reading modes (Manga Right-to-Left & Western Left-to-Right).
+3. Smooth Zoom & Pan: Debounced resize, instant interactive zoom + Lanczos settle, and drag-panning when zoomed.
+4. Smooth AI Page Upscaling: Multi-mode edge-directed upscaling (2x Smooth, 2x Crisp, 4x Ultra, Auto-Upscale)
+   for both single pages and double-page spreads.
+5. External Creative App Integration: One-click export & launch into Aseprite (PNG), Adobe Photoshop (PDF),
+   and Clip Studio Paint (PDF), plus OLE file drag-and-drop.
 """
 
-import os
-import sys
 import io
 import re
+import sys
 import zipfile
 import tempfile
 import threading
+from collections import OrderedDict
 from pathlib import Path
-from typing import List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 import tkinter as tk
 from tkinter import ttk, messagebox
 from PIL import Image, ImageTk
+
+# Allow large artbook foldouts without DecompressionBombWarning
+Image.MAX_IMAGE_PIXELS = None
 
 # Project imports
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -46,10 +48,9 @@ except ImportError:
     BookEditorWindow = None
 
 try:
-    from folder_to_pdf import extract_archive_images, natural_sort_key
+    from folder_to_pdf import extract_archive_images
 except ImportError:
     extract_archive_images = None
-    natural_sort_key = None
 
 
 SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".gif"}
@@ -57,6 +58,8 @@ SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".gif
 
 class ComicReaderWindow(tk.Toplevel):
     """Modern Comic & Artbook Reader Window."""
+
+    RAW_CACHE_MAX = 12
 
     def __init__(
         self,
@@ -76,33 +79,47 @@ class ComicReaderWindow(tk.Toplevel):
         self.spread_offset = "cover_alone"  # "cover_alone", "paired", or "cover_and_back"
         self.cover_alone_in_spread = True
         self.reading_direction = "rtl"  # "rtl" (manga) or "ltr" (western)
-        self.zoom_mode = "fit_window"  # "fit_window", "fit_width", "fit_height", "custom"
+        self.zoom_mode = "fit_window"  # "fit_window", "fit_width", "fit_height", "100%", "custom"
         self.zoom_factor = 1.0
         self.is_fullscreen = False
         self.show_sidebar = False
 
-        # TTS & AI Upscale State
+        # TTS & Smooth Upscale State
         self.narrator: Optional[tts_helper.BookTTSNarrator] = None
-        self._upscaled_cache = {}
+        self._upscaled_cache: Dict[int, Image.Image] = {}
+        self._upscale_bypass: set[int] = set()
+        self.upscale_mode = "smooth"
+        self.upscale_scale = 2
+        self.auto_upscale_var = tk.BooleanVar(value=False)
+        self._upscaling_in_flight: set[int] = set()
         self._temp_cleanup_dir: Optional[tempfile.TemporaryDirectory] = None
 
-        # Data sources
-        self.pdf_doc: Optional[pdfium.PdfDocument] = None
+        # Data sources & LRU caches for smooth navigation/zoom
+        self.pdf_doc: Optional["pdfium.PdfDocument"] = None
         self.image_entries: List[Union[Path, bytes, Image.Image]] = []
         self.total_pages = 0
         self.page_labels: List[str] = []
+        self._raw_page_cache: "OrderedDict[int, Image.Image]" = OrderedDict()
+        self._page_dims_cache: Dict[int, Tuple[int, int]] = {}
+        self._sidebar_photos: List[ImageTk.PhotoImage] = []
 
-        # Rendered cache
+        # Rendered display cache & debounce handles
         self.cached_display_photo: Optional[ImageTk.PhotoImage] = None
         self.cached_page_image: Optional[Image.Image] = None
+        self._composed_key = None
+        self._last_canvas_size: Tuple[int, int] = (0, 0)
+        self._resize_after_id: Optional[str] = None
+        self._hq_settle_after_id: Optional[str] = None
+        self._is_zoomed_scrollable = False
 
-        # Drag state for Photoshop PDF drag-out
+        # Drag / Pan state
         self.drag_start_x = 0
         self.drag_start_y = 0
+        self._did_pan_or_drag = False
 
         self.title(f"Artbook & Comic Reader - {self.book_source.name}")
-        self.geometry("1150x850")
-        self.minsize(600, 450)
+        self.geometry("1180x860")
+        self.minsize(640, 460)
 
         self._setup_theme()
         self._build_ui()
@@ -133,7 +150,7 @@ class ComicReaderWindow(tk.Toplevel):
 
     def _build_ui(self):
         # 1. Top Navigation & Tool Bar
-        self.top_bar = tk.Frame(self, bg=self.bar_bg, pady=4, padx=10, bd=1, relief=tk.SOLID)
+        self.top_bar = tk.Frame(self, bg=self.bar_bg, pady=4, padx=8, bd=1, relief=tk.SOLID)
         self.top_bar.pack(side=tk.TOP, fill=tk.X)
 
         # Left controls: Sidebar toggle & Book Title
@@ -148,20 +165,20 @@ class ComicReaderWindow(tk.Toplevel):
             bg=self.btn_bg,
             fg=self.text_color,
             relief=tk.FLAT,
-            padx=8,
+            padx=7,
             pady=3,
             cursor="hand2",
         )
-        self.btn_sidebar.pack(side=tk.LEFT, padx=3)
+        self.btn_sidebar.pack(side=tk.LEFT, padx=2)
 
         self.lbl_title = tk.Label(
             left_box,
-            text=self.book_source.name[:35] + ("…" if len(self.book_source.name) > 35 else ""),
+            text=self.book_source.name[:28] + ("…" if len(self.book_source.name) > 28 else ""),
             font=("Segoe UI", 10, "bold"),
             bg=self.bar_bg,
             fg=self.text_color,
         )
-        self.lbl_title.pack(side=tk.LEFT, padx=10)
+        self.lbl_title.pack(side=tk.LEFT, padx=8)
 
         # Center controls: Page Navigation
         center_box = tk.Frame(self.top_bar, bg=self.bar_bg)
@@ -175,11 +192,11 @@ class ComicReaderWindow(tk.Toplevel):
             bg=self.btn_bg,
             fg=self.text_color,
             relief=tk.FLAT,
-            padx=8,
+            padx=7,
             pady=3,
             cursor="hand2",
         )
-        self.btn_prev.pack(side=tk.LEFT, padx=4)
+        self.btn_prev.pack(side=tk.LEFT, padx=3)
 
         self.ent_page = tk.Entry(
             center_box,
@@ -200,7 +217,7 @@ class ComicReaderWindow(tk.Toplevel):
             bg=self.bar_bg,
             fg=self.text_color,
         )
-        self.lbl_page_total.pack(side=tk.LEFT, padx=4)
+        self.lbl_page_total.pack(side=tk.LEFT, padx=3)
 
         self.btn_next = tk.Button(
             center_box,
@@ -210,17 +227,16 @@ class ComicReaderWindow(tk.Toplevel):
             bg=self.btn_bg,
             fg=self.text_color,
             relief=tk.FLAT,
-            padx=8,
+            padx=7,
             pady=3,
             cursor="hand2",
         )
-        self.btn_next.pack(side=tk.LEFT, padx=4)
+        self.btn_next.pack(side=tk.LEFT, padx=3)
 
-        # Right controls: Layout, Zoom, Photoshop & Edit
+        # Right controls: Layout, Zoom, Upscale, Edit, TTS, Aseprite & Photoshop
         right_box = tk.Frame(self.top_bar, bg=self.bar_bg)
         right_box.pack(side=tk.RIGHT)
 
-        # Single / Double spread toggle
         self.btn_spread = tk.Button(
             right_box,
             text="📄 Single",
@@ -229,13 +245,12 @@ class ComicReaderWindow(tk.Toplevel):
             bg=self.btn_bg,
             fg=self.text_color,
             relief=tk.FLAT,
-            padx=8,
+            padx=6,
             pady=3,
             cursor="hand2",
         )
-        self.btn_spread.pack(side=tk.LEFT, padx=3)
+        self.btn_spread.pack(side=tk.LEFT, padx=2)
 
-        # Spread Alignment / Cover Offset toggle
         self.btn_spread_offset = tk.Button(
             right_box,
             text="★ Cover Alone",
@@ -244,29 +259,27 @@ class ComicReaderWindow(tk.Toplevel):
             bg=self.btn_bg,
             fg=self.text_color,
             relief=tk.FLAT,
-            padx=8,
+            padx=6,
             pady=3,
             cursor="hand2",
             state=tk.DISABLED,
         )
-        self.btn_spread_offset.pack(side=tk.LEFT, padx=3)
+        self.btn_spread_offset.pack(side=tk.LEFT, padx=2)
 
-        # Reading direction (RTL / LTR)
         self.btn_direction = tk.Button(
             right_box,
-            text="📖 RTL (Manga)",
+            text="📖 RTL",
             command=self.toggle_direction,
             font=("Segoe UI", 9),
             bg=self.btn_bg,
             fg=self.text_color,
             relief=tk.FLAT,
-            padx=8,
+            padx=6,
             pady=3,
             cursor="hand2",
         )
-        self.btn_direction.pack(side=tk.LEFT, padx=3)
+        self.btn_direction.pack(side=tk.LEFT, padx=2)
 
-        # Zoom Mode Button
         self.btn_zoom = tk.Button(
             right_box,
             text="🔍 Fit Window",
@@ -275,13 +288,12 @@ class ComicReaderWindow(tk.Toplevel):
             bg=self.btn_bg,
             fg=self.text_color,
             relief=tk.FLAT,
-            padx=8,
+            padx=6,
             pady=3,
             cursor="hand2",
         )
-        self.btn_zoom.pack(side=tk.LEFT, padx=3)
+        self.btn_zoom.pack(side=tk.LEFT, padx=2)
 
-        # Fullscreen Toggle
         self.btn_fullscreen = tk.Button(
             right_box,
             text="⛶",
@@ -294,73 +306,86 @@ class ComicReaderWindow(tk.Toplevel):
             pady=3,
             cursor="hand2",
         )
-        self.btn_fullscreen.pack(side=tk.LEFT, padx=3)
+        self.btn_fullscreen.pack(side=tk.LEFT, padx=2)
 
-        # Edit Pages Button (Opens Book Editor)
         self.btn_edit = tk.Button(
             right_box,
-            text="✏️ Edit / Rearrange",
+            text="✏️ Edit",
             command=self.open_book_editor,
             font=("Segoe UI", 9, "bold"),
             bg="#2ea44f" if self.dark_mode else "#1f883d",
             fg="white",
             relief=tk.FLAT,
-            padx=8,
+            padx=7,
             pady=3,
             cursor="hand2",
         )
-        self.btn_edit.pack(side=tk.LEFT, padx=3)
+        self.btn_edit.pack(side=tk.LEFT, padx=2)
 
-        # AI Upscale Button
+        # Smooth AI Upscale Button (left-click toggles/runs, right-click opens preset menu)
         self.btn_upscale = tk.Button(
             right_box,
-            text="✨ AI Upscale",
+            text="✨ Smooth Upscale",
             command=self.upscale_current_page,
             font=("Segoe UI", 9, "bold"),
             bg="#6f42c1" if self.dark_mode else "#8250df",
             fg="white",
             relief=tk.FLAT,
-            padx=8,
+            padx=7,
             pady=3,
             cursor="hand2",
         )
-        self.btn_upscale.pack(side=tk.LEFT, padx=3)
+        self.btn_upscale.pack(side=tk.LEFT, padx=2)
+        self.btn_upscale.bind("<Button-3>", self._show_upscale_menu)
 
-        # Text to Speech Narration Button
         self.btn_tts = tk.Button(
             right_box,
-            text="🔊 Read Aloud",
+            text="🔊 TTS",
             command=self.toggle_tts,
             font=("Segoe UI", 9, "bold"),
             bg="#d29922" if self.dark_mode else "#bf8700",
             fg="black" if self.dark_mode else "white",
             relief=tk.FLAT,
-            padx=8,
+            padx=7,
             pady=3,
             cursor="hand2",
         )
-        self.btn_tts.pack(side=tk.LEFT, padx=3)
+        self.btn_tts.pack(side=tk.LEFT, padx=2)
 
-        # Photoshop Drag & Launch Button
+        # Aseprite Direct Import Button (PNG)
+        self.btn_aseprite = tk.Button(
+            right_box,
+            text="👾 Aseprite",
+            command=self.open_current_in_aseprite,
+            font=("Segoe UI", 9, "bold"),
+            bg="#5c3d6e" if self.dark_mode else "#7d5295",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=7,
+            pady=3,
+            cursor="hand2",
+        )
+        self.btn_aseprite.pack(side=tk.LEFT, padx=2)
+
+        # Photoshop Launch Button (PDF)
         self.btn_photoshop = tk.Button(
             right_box,
-            text="🎨 Photoshop (PDF)",
+            text="🎨 Photoshop",
             command=self.open_current_in_photoshop,
             font=("Segoe UI", 9, "bold"),
             bg="#001e36" if self.dark_mode else "#31a8ff",
             fg="#31a8ff" if self.dark_mode else "#ffffff",
             relief=tk.FLAT,
-            padx=8,
+            padx=7,
             pady=3,
             cursor="hand2",
         )
-        self.btn_photoshop.pack(side=tk.LEFT, padx=3)
+        self.btn_photoshop.pack(side=tk.LEFT, padx=2)
 
         # 2. Main Center Body (Thumbnail Sidebar + Canvas)
         self.body_frame = tk.Frame(self, bg=self.canvas_bg)
         self.body_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
-        # Sidebar Drawer for thumbnails (initially hidden)
         self.sidebar_frame = tk.Frame(self.body_frame, bg=self.bar_bg, width=170)
         self.sidebar_canvas = tk.Canvas(self.sidebar_frame, bg=self.bar_bg, highlightthickness=0, width=160)
         self.sidebar_scroll = ttk.Scrollbar(self.sidebar_frame, orient=tk.VERTICAL, command=self.sidebar_canvas.yview)
@@ -369,13 +394,14 @@ class ComicReaderWindow(tk.Toplevel):
         self.sidebar_scroll.pack(side=tk.RIGHT, fill=tk.Y)
         self.sidebar_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        # Main Page Canvas
         self.canvas = tk.Canvas(
             self.body_frame,
             bg=self.canvas_bg,
             highlightthickness=0,
             bd=0,
             cursor="hand2",
+            xscrollincrement=1,
+            yscrollincrement=1,
         )
         self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
@@ -392,9 +418,23 @@ class ComicReaderWindow(tk.Toplevel):
             variable=self.slider_var,
             command=self._on_slider_scrub,
         )
-        self.scrub_slider.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=10)
+        self.scrub_slider.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8)
 
-        # TTS Auto Flip Checkbox
+        self.chk_auto_upscale = tk.Checkbutton(
+            self.bottom_bar,
+            text="Auto-Upscale",
+            variable=self.auto_upscale_var,
+            command=self._on_toggle_auto_upscale,
+            bg=self.bar_bg,
+            fg=self.text_color,
+            selectcolor=self.bg_color,
+            activebackground=self.bar_bg,
+            activeforeground=self.text_color,
+            font=("Segoe UI", 8),
+            cursor="hand2",
+        )
+        self.chk_auto_upscale.pack(side=tk.LEFT, padx=4)
+
         self.tts_auto_flip_var = tk.BooleanVar(value=True)
         self.chk_auto_flip = tk.Checkbutton(
             self.bottom_bar,
@@ -408,21 +448,25 @@ class ComicReaderWindow(tk.Toplevel):
             font=("Segoe UI", 8),
             cursor="hand2",
         )
-        self.chk_auto_flip.pack(side=tk.LEFT, padx=6)
+        self.chk_auto_flip.pack(side=tk.LEFT, padx=4)
 
         self.lbl_footer = tk.Label(
             self.bottom_bar,
-            text="Tip: Click left/right to flip • C/O = Shift Spread Alignment • Drag page to Photoshop • F = Fullscreen",
+            text="Tip: Click left/right to flip • Ctrl+Wheel = Smooth Zoom • Right-click page for Aseprite/Photoshop/Upscale",
             font=("Segoe UI", 8),
             bg=self.bar_bg,
             fg=self.text_muted,
         )
-        self.lbl_footer.pack(side=tk.RIGHT, padx=10)
+        self.lbl_footer.pack(side=tk.RIGHT, padx=8)
 
         # Canvas Events
-        self.canvas.bind("<Configure>", lambda e: self.render_current_view())
-        self.canvas.bind("<ButtonPress-1>", self._on_canvas_click)
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+        self.canvas.bind("<ButtonPress-1>", self._on_canvas_press)
         self.canvas.bind("<B1-Motion>", self._on_canvas_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_canvas_release)
+        self.canvas.bind("<ButtonPress-2>", self._on_pan_start)
+        self.canvas.bind("<B2-Motion>", self._on_pan_move)
+        self.canvas.bind("<Button-3>", self._show_canvas_context_menu)
         self.canvas.bind("<MouseWheel>", self._on_mousewheel)
 
         # Global Keyboard Navigation
@@ -432,22 +476,37 @@ class ComicReaderWindow(tk.Toplevel):
         self.bind("<a>", lambda e: self._on_key_left())
         self.bind("<space>", lambda e: self.next_page())
         self.bind("<Shift-space>", lambda e: self.prev_page())
-        self.bind("<Prior>", lambda e: self.prev_page())  # Page Up
-        self.bind("<Next>", lambda e: self.next_page())   # Page Down
+        self.bind("<Prior>", lambda e: self.prev_page())
+        self.bind("<Next>", lambda e: self.next_page())
         self.bind("<Home>", lambda e: self.jump_to_page(0))
         self.bind("<End>", lambda e: self.jump_to_page(self.total_pages - 1))
         self.bind("<f>", lambda e: self.toggle_fullscreen())
         self.bind("<F11>", lambda e: self.toggle_fullscreen())
         self.bind("<Escape>", lambda e: self.exit_fullscreen())
         self.bind("<Control-c>", lambda e: self.copy_page_to_clipboard())
+        self.bind("<u>", lambda e: self.upscale_current_page())
         self.bind("<c>", lambda e: self.cycle_spread_offset())
         self.bind("<o>", lambda e: self.cycle_spread_offset())
 
+    def _on_canvas_configure(self, event):
+        new_size = (event.width, event.height)
+        if new_size == self._last_canvas_size:
+            return
+        self._last_canvas_size = new_size
+        if self._resize_after_id:
+            try:
+                self.after_cancel(self._resize_after_id)
+            except Exception:
+                pass
+        self._resize_after_id = self.after(16, lambda: self.render_current_view(fast_preview=True))
+
     def _load_book(self):
         """Loads pages from PDF, Folder, or Comic/Archive file (CBZ, ZIP, 7Z, CBR, RAR)."""
+        self._raw_page_cache.clear()
+        self._page_dims_cache.clear()
+        self._composed_key = None
         ext = self.book_source.suffix.lower()
 
-        # 1. Standalone PDF Document
         if self.book_source.is_file() and ext == ".pdf":
             if pdfium:
                 try:
@@ -459,38 +518,33 @@ class ComicReaderWindow(tk.Toplevel):
                     self.destroy()
                     return
 
-        # 2. ZIP and CBZ Archives (May contain images OR archived PDF documents)
         elif self.book_source.is_file() and ext in (".cbz", ".zip"):
             try:
-                zf = zipfile.ZipFile(self.book_source, "r")
-                # Check for archived PDF files first (transparent archive reading)
-                pdf_names = sorted(
-                    [n for n in zf.namelist() if Path(n).suffix.lower() == ".pdf" and not Path(n).name.startswith("._")],
-                    key=lambda x: [int(c) if c.isdigit() else c.lower() for c in re.split(r'(\d+)', x)]
-                )
-                if pdf_names and pdfium:
-                    raw_pdf_bytes = zf.read(pdf_names[0])
-                    self.pdf_doc = pdfium.PdfDocument(raw_pdf_bytes)
-                    self.total_pages = len(self.pdf_doc)
-                    self.page_labels = [f"Page {i + 1}" for i in range(self.total_pages)]
-                    self.lbl_title.config(text=f"{self.book_source.stem[:25]} [{Path(pdf_names[0]).stem[:15]}]")
-                    zf.close()
-                else:
-                    namelist = sorted(
-                        [n for n in zf.namelist() if Path(n).suffix.lower() in SUPPORTED_IMAGE_EXTS and not Path(n).name.startswith("._")],
+                with zipfile.ZipFile(self.book_source, "r") as zf:
+                    pdf_names = sorted(
+                        [n for n in zf.namelist() if Path(n).suffix.lower() == ".pdf" and not Path(n).name.startswith("._")],
                         key=lambda x: [int(c) if c.isdigit() else c.lower() for c in re.split(r'(\d+)', x)]
                     )
-                    for name in namelist:
-                        self.image_entries.append(zf.read(name))
-                        self.page_labels.append(Path(name).name)
-                    self.total_pages = len(self.image_entries)
-                    zf.close()
+                    if pdf_names and pdfium:
+                        raw_pdf_bytes = zf.read(pdf_names[0])
+                        self.pdf_doc = pdfium.PdfDocument(raw_pdf_bytes)
+                        self.total_pages = len(self.pdf_doc)
+                        self.page_labels = [f"Page {i + 1}" for i in range(self.total_pages)]
+                        self.lbl_title.config(text=f"{self.book_source.stem[:20]} [{Path(pdf_names[0]).stem[:12]}]")
+                    else:
+                        namelist = sorted(
+                            [n for n in zf.namelist() if Path(n).suffix.lower() in SUPPORTED_IMAGE_EXTS and not Path(n).name.startswith("._")],
+                            key=lambda x: [int(c) if c.isdigit() else c.lower() for c in re.split(r'(\d+)', x)]
+                        )
+                        for name in namelist:
+                            self.image_entries.append(zf.read(name))
+                            self.page_labels.append(Path(name).name)
+                        self.total_pages = len(self.image_entries)
             except Exception as err:
                 messagebox.showerror("Error Opening Archive", str(err))
                 self.destroy()
                 return
 
-        # 3. 7-Zip & CB7 Archives (May contain images OR archived PDF documents)
         elif self.book_source.is_file() and ext in (".7z", ".cb7"):
             try:
                 import py7zr
@@ -511,7 +565,7 @@ class ComicReaderWindow(tk.Toplevel):
                             self.pdf_doc = pdfium.PdfDocument(raw_pdf_bytes)
                             self.total_pages = len(self.pdf_doc)
                             self.page_labels = [f"Page {i + 1}" for i in range(self.total_pages)]
-                            self.lbl_title.config(text=f"{self.book_source.stem[:25]} [{Path(pdf_names[0]).stem[:15]}]")
+                            self.lbl_title.config(text=f"{self.book_source.stem[:20]} [{Path(pdf_names[0]).stem[:12]}]")
                         elif img_names:
                             sz.extract(path=td, targets=img_names)
                             for name in img_names:
@@ -525,7 +579,6 @@ class ComicReaderWindow(tk.Toplevel):
                 self.destroy()
                 return
 
-        # 4. CBR & RAR Comic Archives
         elif self.book_source.is_file() and ext in (".cbr", ".rar"):
             try:
                 if extract_archive_images:
@@ -543,7 +596,6 @@ class ComicReaderWindow(tk.Toplevel):
                 self.destroy()
                 return
 
-        # 5. Image Scans Directory
         elif self.book_source.is_dir():
             files = sorted(
                 [p for p in self.book_source.iterdir() if p.suffix.lower() in SUPPORTED_IMAGE_EXTS],
@@ -554,77 +606,117 @@ class ComicReaderWindow(tk.Toplevel):
                 self.page_labels.append(p.name)
             self.total_pages = len(self.image_entries)
 
+        elif self.book_source.is_file() and ext in SUPPORTED_IMAGE_EXTS:
+            self.image_entries.append(self.book_source)
+            self.page_labels.append(self.book_source.name)
+            self.total_pages = 1
+
         if self.total_pages == 0:
             messagebox.showwarning("Empty Document", "No pages or images found in this book.")
             self.destroy()
             return
 
-        self.scrub_slider.config(to=self.total_pages)
+        self.scrub_slider.config(to=max(1, self.total_pages))
         self.lbl_page_total.config(text=f"/ {self.total_pages}")
         self.jump_to_page(self.current_page)
 
-    def _get_page_pil_image(self, page_idx: int) -> Optional[Image.Image]:
-        """Loads and returns the high-quality PIL Image for a given page index."""
+    def _get_page_dimensions(self, page_idx: int) -> Optional[Tuple[int, int]]:
+        """Fast O(1) page dimension check without decoding full PDF bitmaps."""
+        if not (0 <= page_idx < self.total_pages):
+            return None
+        if page_idx in self._page_dims_cache:
+            return self._page_dims_cache[page_idx]
+
+        dims = None
+        if self.pdf_doc:
+            try:
+                pw, ph = self.pdf_doc.get_page(page_idx).get_size()
+                dims = (int(pw * 2), int(ph * 2))
+            except Exception:
+                pass
+        elif self.image_entries:
+            entry = self.image_entries[page_idx]
+            try:
+                if isinstance(entry, bytes):
+                    with Image.open(io.BytesIO(entry)) as im:
+                        dims = im.size
+                elif isinstance(entry, Path):
+                    with Image.open(entry) as im:
+                        dims = im.size
+                elif isinstance(entry, Image.Image):
+                    dims = entry.size
+            except Exception:
+                pass
+
+        if dims:
+            self._page_dims_cache[page_idx] = dims
+        return dims
+
+    def _get_raw_page_pil_image(self, page_idx: int) -> Optional[Image.Image]:
+        """Loads and caches the un-upscaled PIL Image for a page, closing file handles immediately."""
         if not (0 <= page_idx < self.total_pages):
             return None
 
-        # Return cached AI-upscaled image if present
-        if hasattr(self, "_upscaled_cache") and page_idx in self._upscaled_cache:
-            return self._upscaled_cache[page_idx]
+        if page_idx in self._raw_page_cache:
+            self._raw_page_cache.move_to_end(page_idx)
+            return self._raw_page_cache[page_idx]
 
+        img: Optional[Image.Image] = None
         if self.pdf_doc:
             page = self.pdf_doc.get_page(page_idx)
-            # High-resolution rendering: 2.0x scale (crisp 144-200 DPI display)
             bitmap = page.render(scale=2.0)
-            return bitmap.to_pil()
+            img = bitmap.to_pil()
         elif self.image_entries:
             entry = self.image_entries[page_idx]
             if isinstance(entry, bytes):
-                return Image.open(io.BytesIO(entry))
+                with Image.open(io.BytesIO(entry)) as raw_im:
+                    raw_im.load()
+                    img = raw_im.copy()
             elif isinstance(entry, Path):
-                return Image.open(entry)
+                with Image.open(entry) as raw_im:
+                    raw_im.load()
+                    img = raw_im.copy()
             elif isinstance(entry, Image.Image):
-                return entry.copy()
-        return None
+                img = entry.copy()
+
+        if img is not None:
+            self._page_dims_cache[page_idx] = img.size
+            self._raw_page_cache[page_idx] = img
+            while len(self._raw_page_cache) > self.RAW_CACHE_MAX:
+                self._raw_page_cache.popitem(last=False)
+        return img
+
+    def _get_page_pil_image(self, page_idx: int) -> Optional[Image.Image]:
+        """Returns the active PIL Image (upscaled if available & enabled, otherwise raw)."""
+        if not (0 <= page_idx < self.total_pages):
+            return None
+        if page_idx in self._upscaled_cache and page_idx not in self._upscale_bypass:
+            return self._upscaled_cache[page_idx]
+        return self._get_raw_page_pil_image(page_idx)
 
     def get_pages_for_current_view(self) -> List[int]:
-        """
-        Calculates the exact list of page indices to display together in the active view:
-        - In Single mode: [current_page]
-        - In Double mode:
-          * Handles wide landscape splash pages (displayed alone, not squished)
-          * 'cover_alone': Page 0 alone, then [1,2], [3,4], [5,6]...
-          * 'paired': [0,1], [2,3], [4,5]... (for books with no cover or 2-page cover)
-          * 'cover_and_back': Page 0 alone, inside spreads [1,2], [3,4]..., and back cover alone
-        """
+        """Calculates the exact list of page indices to display together in the active view."""
         if self.total_pages == 0:
             return []
 
-        is_spread = (self.spread_mode == "double")
-
-        if not is_spread:
+        if self.spread_mode != "double":
             return [self.current_page]
 
         curr = self.current_page
         N = self.total_pages
 
-        # Check if current page is already a wide / landscape two-page splash
-        img_curr = self._get_page_pil_image(curr)
-        if img_curr and img_curr.width > img_curr.height * 1.15:
+        dims_curr = self._get_page_dimensions(curr)
+        if dims_curr and dims_curr[0] > dims_curr[1] * 1.15:
             return [curr]
 
         if self.spread_offset == "cover_alone":
             if curr == 0:
                 return [0]
-            # Odd pages start the spread
             p1 = curr if (curr % 2 == 1) else (curr - 1)
             p2 = p1 + 1 if (p1 + 1 < N) else None
-
         elif self.spread_offset == "paired":
-            # Even pages start the spread: 0-1, 2-3, 4-5...
             p1 = curr if (curr % 2 == 0) else (curr - 1)
             p2 = p1 + 1 if (p1 + 1 < N) else None
-
         elif self.spread_offset == "cover_and_back":
             if curr == 0:
                 return [0]
@@ -632,76 +724,94 @@ class ComicReaderWindow(tk.Toplevel):
                 return [N - 1]
             p1 = curr if (curr % 2 == 1) else (curr - 1)
             p2 = p1 + 1
-            # If p2 happens to be the back cover (N - 1), don't pair it
             if p2 >= N - 1:
                 p2 = None
         else:
             p1 = curr
             p2 = curr + 1 if (curr + 1 < N) else None
 
-        # Guard against wide page as p2
         if p2 is not None:
-            img2 = self._get_page_pil_image(p2)
-            if img2 and img2.width > img2.height * 1.15:
-                # p2 is wide landscape, do not pair with p1
+            dims2 = self._get_page_dimensions(p2)
+            if dims2 and dims2[0] > dims2[1] * 1.15:
                 return [p1]
             return [p1, p2]
 
         return [p1]
 
-    def render_current_view(self):
-        """Renders single page or double page spread onto canvas."""
-        if self.total_pages == 0:
+    def _update_upscale_button_state(self, pages_to_show: List[int]):
+        all_upscaled = bool(pages_to_show) and all(
+            (p in self._upscaled_cache and p not in self._upscale_bypass) for p in pages_to_show
+        )
+        if any(p in self._upscaling_in_flight for p in pages_to_show):
+            self.btn_upscale.config(text="⏳ Upscaling...", state=tk.DISABLED)
+        elif all_upscaled:
+            self.btn_upscale.config(
+                text=f"✨ Upscaled {self.upscale_scale}x ✓",
+                state=tk.NORMAL,
+                bg="#2ea44f" if self.dark_mode else "#1f883d",
+            )
+        else:
+            self.btn_upscale.config(
+                text="✨ Smooth Upscale",
+                state=tk.NORMAL,
+                bg="#6f42c1" if self.dark_mode else "#8250df",
+            )
+
+    def render_current_view(self, fast_preview: bool = False):
+        """Renders single page or double page spread onto canvas with smooth caching."""
+        if self.total_pages == 0 or not self.canvas.winfo_exists():
             return
 
         canvas_w = max(100, self.canvas.winfo_width())
         canvas_h = max(100, self.canvas.winfo_height())
 
-        # Determine which pages to show
         pages_to_show = self.get_pages_for_current_view()
         if not pages_to_show:
             return
 
-        # Ensure current_page tracks primary page of this spread
         self.current_page = pages_to_show[0]
+        self._update_upscale_button_state(pages_to_show)
 
-        # Render images
-        pil_images = []
-        for p_idx in pages_to_show:
-            img = self._get_page_pil_image(p_idx)
-            if img:
-                pil_images.append(img)
+        # Build cache key so zooming/resizing does not re-compose spreads
+        up_flags = tuple((p in self._upscaled_cache and p not in self._upscale_bypass, id(self._upscaled_cache.get(p))) for p in pages_to_show)
+        comp_key = (tuple(pages_to_show), self.reading_direction, up_flags)
 
-        if not pil_images:
-            return
+        if comp_key != self._composed_key or self.cached_page_image is None:
+            pil_images = []
+            for p_idx in pages_to_show:
+                img = self._get_page_pil_image(p_idx)
+                if img:
+                    pil_images.append(img)
 
-        # Combine if spread
-        if len(pil_images) == 2:
-            left_img, right_img = pil_images[0], pil_images[1]
-            if self.reading_direction == "rtl":
-                # Manga order: right page is first (p1), left page is second (p2)
-                left_img, right_img = pil_images[1], pil_images[0]
+            if not pil_images:
+                return
 
-            # Match height
-            target_h = max(left_img.height, right_img.height)
-            if left_img.height != target_h:
-                new_w = int(left_img.width * (target_h / left_img.height))
-                left_img = left_img.resize((new_w, target_h), Image.Resampling.LANCZOS)
-            if right_img.height != target_h:
-                new_w = int(right_img.width * (target_h / right_img.height))
-                right_img = right_img.resize((new_w, target_h), Image.Resampling.LANCZOS)
+            if len(pil_images) == 2:
+                left_img, right_img = pil_images[0], pil_images[1]
+                if self.reading_direction == "rtl":
+                    left_img, right_img = pil_images[1], pil_images[0]
 
-            combined_w = left_img.width + right_img.width
-            combined_img = Image.new("RGB", (combined_w, target_h), color=(20, 20, 20))
-            combined_img.paste(left_img, (0, 0))
-            combined_img.paste(right_img, (left_img.width, 0))
-            final_img = combined_img
+                target_h = max(left_img.height, right_img.height)
+                if left_img.height != target_h:
+                    new_w = int(left_img.width * (target_h / left_img.height))
+                    left_img = left_img.resize((new_w, target_h), Image.Resampling.LANCZOS)
+                if right_img.height != target_h:
+                    new_w = int(right_img.width * (target_h / right_img.height))
+                    right_img = right_img.resize((new_w, target_h), Image.Resampling.LANCZOS)
+
+                combined_w = left_img.width + right_img.width
+                combined_img = Image.new("RGB", (combined_w, target_h), color=(20, 20, 20))
+                combined_img.paste(left_img, (0, 0))
+                combined_img.paste(right_img, (left_img.width, 0))
+                final_img = combined_img
+            else:
+                final_img = pil_images[0]
+
+            self.cached_page_image = final_img
+            self._composed_key = comp_key
         else:
-            final_img = pil_images[0]
+            final_img = self.cached_page_image
 
-        self.cached_page_image = final_img
-
-        # Apply Zoom & Scaling to fit canvas
         orig_w, orig_h = final_img.size
         scale_w = canvas_w / orig_w
         scale_h = canvas_h / orig_h
@@ -719,18 +829,26 @@ class ComicReaderWindow(tk.Toplevel):
 
         disp_w = max(10, int(orig_w * scale))
         disp_h = max(10, int(orig_h * scale))
+        self._is_zoomed_scrollable = (disp_w > canvas_w + 8) or (disp_h > canvas_h + 8)
 
-        disp_img = final_img.resize((disp_w, disp_h), Image.Resampling.LANCZOS)
+        # Use fast BILINEAR during interactive drag/zoom, then settle with high-order LANCZOS
+        resample_filter = Image.Resampling.BILINEAR if fast_preview else Image.Resampling.LANCZOS
+        if disp_w == orig_w and disp_h == orig_h:
+            disp_img = final_img
+        else:
+            disp_img = final_img.resize((disp_w, disp_h), resample_filter)
+
         self.cached_display_photo = ImageTk.PhotoImage(disp_img)
 
-        # Draw centered on canvas
         self.canvas.delete("all")
         x = max(0, (canvas_w - disp_w) // 2)
         y = max(0, (canvas_h - disp_h) // 2)
         self.canvas.create_image(x, y, anchor=tk.NW, image=self.cached_display_photo, tags="page")
-        self.canvas.configure(scrollregion=(0, 0, max(canvas_w, disp_w), max(canvas_h, disp_h)))
+        self.canvas.configure(
+            scrollregion=(0, 0, max(canvas_w, disp_w), max(canvas_h, disp_h)),
+            cursor="fleur" if self._is_zoomed_scrollable else "hand2",
+        )
 
-        # Update controls
         self.ent_page.delete(0, tk.END)
         if len(pages_to_show) == 2:
             self.ent_page.insert(0, f"{pages_to_show[0] + 1}-{pages_to_show[1] + 1}")
@@ -738,10 +856,21 @@ class ComicReaderWindow(tk.Toplevel):
             self.ent_page.insert(0, str(pages_to_show[0] + 1))
         self.slider_var.set(pages_to_show[0] + 1)
 
+        if fast_preview:
+            if self._hq_settle_after_id:
+                try:
+                    self.after_cancel(self._hq_settle_after_id)
+                except Exception:
+                    pass
+            self._hq_settle_after_id = self.after(90, lambda: self.render_current_view(fast_preview=False))
+
+        # Trigger background auto-upscale if enabled
+        if self.auto_upscale_var.get():
+            self._maybe_auto_upscale(pages_to_show)
+
     # --- Navigation ---
 
     def next_page(self):
-        """Advances to next page or spread."""
         pages = self.get_pages_for_current_view()
         if not pages:
             return
@@ -750,7 +879,6 @@ class ComicReaderWindow(tk.Toplevel):
             self.jump_to_page(next_p)
 
     def prev_page(self):
-        """Goes to previous page or spread."""
         pages = self.get_pages_for_current_view()
         if not pages:
             return
@@ -758,10 +886,13 @@ class ComicReaderWindow(tk.Toplevel):
         self.jump_to_page(prev_p)
 
     def jump_to_page(self, page_idx: int):
-        """Jumps directly to specified page index."""
         if hasattr(self, "narrator") and self.narrator and self.narrator.is_speaking:
             self.narrator.stop()
-            self.btn_tts.config(text="🔊 Read Aloud", bg="#d29922" if self.dark_mode else "#bf8700", fg="black" if self.dark_mode else "white")
+            self.btn_tts.config(
+                text="🔊 TTS",
+                bg="#d29922" if self.dark_mode else "#bf8700",
+                fg="black" if self.dark_mode else "white",
+            )
         self.current_page = max(0, min(page_idx, self.total_pages - 1))
         self.render_current_view()
 
@@ -776,10 +907,10 @@ class ComicReaderWindow(tk.Toplevel):
     def _on_slider_scrub(self, val):
         page_idx = int(float(val)) - 1
         if page_idx != self.current_page:
-            self.jump_to_page(page_idx)
+            self.current_page = max(0, min(page_idx, self.total_pages - 1))
+            self.render_current_view(fast_preview=True)
 
     def _on_key_right(self):
-        # In RTL manga, pressing Right arrow turns to PREVIOUS page
         if self.reading_direction == "rtl":
             self.prev_page()
         else:
@@ -791,36 +922,72 @@ class ComicReaderWindow(tk.Toplevel):
         else:
             self.prev_page()
 
-    def _on_canvas_click(self, event):
-        """Clicking left 30% of canvas or right 30% turns page."""
-        w = self.canvas.winfo_width()
+    def _on_pan_start(self, event):
+        self.canvas.scan_mark(event.x, event.y)
+
+    def _on_pan_move(self, event):
+        self.canvas.scan_dragto(event.x, event.y, gain=1)
+
+    def _on_canvas_press(self, event):
         self.drag_start_x = event.x
         self.drag_start_y = event.y
+        self._did_pan_or_drag = False
+        if self._is_zoomed_scrollable:
+            self.canvas.scan_mark(event.x, event.y)
 
+    def _on_canvas_drag(self, event):
+        dist = ((event.x - self.drag_start_x) ** 2 + (event.y - self.drag_start_y) ** 2) ** 0.5
+        if dist < 6:
+            return
+        self._did_pan_or_drag = True
+
+        # Shift+Drag always drags page out to external app; normal drag pans when zoomed in
+        shift_held = bool(event.state & 0x0001)
+        ctrl_held = bool(event.state & 0x0004)
+        if self._is_zoomed_scrollable and not shift_held and not ctrl_held:
+            self.canvas.scan_dragto(event.x, event.y, gain=1)
+        elif dist > 22:
+            if ctrl_held:
+                self.drag_current_page_as_png()
+            else:
+                self.drag_current_page_to_photoshop()
+
+    def _on_canvas_release(self, event):
+        if self._did_pan_or_drag:
+            self._did_pan_or_drag = False
+            return
+        w = self.canvas.winfo_width()
         if event.x < w * 0.28:
             self._on_key_left()
         elif event.x > w * 0.72:
             self._on_key_right()
 
-    def _on_canvas_drag(self, event):
-        """If dragged past threshold, initiates OLE PDF drag-and-drop to Photoshop."""
-        dist = ((event.x - self.drag_start_x)**2 + (event.y - self.drag_start_y)**2)**0.5
-        if dist > 20:
-            # Trigger drag to Photoshop
-            self.drag_current_page_to_photoshop()
-
     def _on_mousewheel(self, event):
-        """Mouse wheel scrolls or flips pages."""
-        if event.state & 0x0004:  # Ctrl held: Zoom in / out
+        if event.state & 0x0004:  # Ctrl held: Smooth zoom in / out
+            if self.zoom_mode != "custom":
+                # Anchor custom zoom smoothly from current effective scale
+                if self.cached_page_image:
+                    cw = max(100, self.canvas.winfo_width())
+                    ch = max(100, self.canvas.winfo_height())
+                    ow, oh = self.cached_page_image.size
+                    if self.zoom_mode == "fit_window":
+                        self.zoom_factor = min(cw / ow, ch / oh) * 0.98
+                    elif self.zoom_mode == "fit_width":
+                        self.zoom_factor = (cw / ow) * 0.98
+                    elif self.zoom_mode == "fit_height":
+                        self.zoom_factor = (ch / oh) * 0.98
+                    else:
+                        self.zoom_factor = 1.0
             if event.delta > 0:
-                self.zoom_factor *= 1.15
+                self.zoom_factor = min(6.0, self.zoom_factor * 1.14)
             else:
-                self.zoom_factor = max(0.2, self.zoom_factor / 1.15)
+                self.zoom_factor = max(0.15, self.zoom_factor / 1.14)
             self.zoom_mode = "custom"
             self.btn_zoom.config(text=f"🔍 {int(self.zoom_factor * 100)}%")
-            self.render_current_view()
+            self.render_current_view(fast_preview=True)
+        elif self._is_zoomed_scrollable and self.zoom_mode in ("fit_width", "100%", "custom"):
+            self.canvas.yview_scroll(int(-40 * (event.delta / 120)), "units")
         else:
-            # Normal scroll: flip page
             if event.delta < 0:
                 self.next_page()
             else:
@@ -834,7 +1001,9 @@ class ComicReaderWindow(tk.Toplevel):
             self.btn_spread.config(text="📖 Double")
             if hasattr(self, "btn_spread_offset"):
                 self.btn_spread_offset.config(state=tk.NORMAL)
-            self.lbl_footer.config(text=f"Double Page Spread mode enabled ({self.spread_offset.replace('_', ' ').title()}). Tip: Press 'C' or 'O' to shift spread alignment.")
+            self.lbl_footer.config(
+                text=f"Double Page Spread mode ({self.spread_offset.replace('_', ' ').title()}). Press 'C' or 'O' to shift alignment."
+            )
         else:
             self.spread_mode = "single"
             self.btn_spread.config(text="📄 Single")
@@ -844,8 +1013,6 @@ class ComicReaderWindow(tk.Toplevel):
         self.render_current_view()
 
     def cycle_spread_offset(self):
-        """Cycles spread offset alignment between Cover Alone, Paired, and Cover+Back Alone."""
-        # If in single page mode, automatically switch to double spread mode first
         if self.spread_mode != "double":
             self.toggle_spread_mode()
             return
@@ -878,10 +1045,10 @@ class ComicReaderWindow(tk.Toplevel):
     def toggle_direction(self):
         if self.reading_direction == "rtl":
             self.reading_direction = "ltr"
-            self.btn_direction.config(text="📖 LTR (Western)")
+            self.btn_direction.config(text="📖 LTR")
         else:
             self.reading_direction = "rtl"
-            self.btn_direction.config(text="📖 RTL (Manga)")
+            self.btn_direction.config(text="📖 RTL")
         self.render_current_view()
 
     def cycle_zoom_mode(self):
@@ -905,9 +1072,9 @@ class ComicReaderWindow(tk.Toplevel):
             self.top_bar.pack_forget()
             self.bottom_bar.pack_forget()
         else:
-            self.top_bar.pack(side=tk.TOP, fill=tk.X)
+            self.top_bar.pack(side=tk.TOP, fill=tk.X, before=self.body_frame)
             self.bottom_bar.pack(side=tk.BOTTOM, fill=tk.X)
-        self.after(50, self.render_current_view)
+        self.after(40, self.render_current_view)
 
     def exit_fullscreen(self):
         if self.is_fullscreen:
@@ -922,23 +1089,28 @@ class ComicReaderWindow(tk.Toplevel):
             self.sidebar_frame.pack_forget()
 
     def _populate_sidebar_thumbnails(self):
-        """Loads thumbnail drawer asynchronously."""
+        """Loads thumbnail drawer asynchronously, creating Tk PhotoImages safely on the main thread."""
         self.sidebar_canvas.delete("all")
+        self._sidebar_photos.clear()
         thumb_w, thumb_h = 130, 175
         item_spacing = thumb_h + 25
 
         def _worker():
-            total_thumbs = min(50, self.total_pages)
+            total_thumbs = min(60, self.total_pages)
             for idx in range(total_thumbs):
-                img = self._get_page_pil_image(idx)
-                if img:
-                    img.thumbnail((thumb_w, thumb_h))
-                    photo = ImageTk.PhotoImage(img)
+                if not self.winfo_exists() or not self.show_sidebar:
+                    return
+                raw_img = self._get_raw_page_pil_image(idx)
+                if raw_img:
+                    thumb_copy = raw_img.copy()
+                    thumb_copy.thumbnail((thumb_w, thumb_h), Image.Resampling.BILINEAR)
                     y_pos = 10 + idx * item_spacing
 
-                    def _draw(i=idx, p=photo, pos=y_pos):
+                    def _draw(i=idx, pil_t=thumb_copy, pos=y_pos):
                         if self.sidebar_canvas.winfo_exists():
-                            item = self.sidebar_canvas.create_image(15, pos, anchor=tk.NW, image=p)
+                            photo = ImageTk.PhotoImage(pil_t)
+                            self._sidebar_photos.append(photo)
+                            item = self.sidebar_canvas.create_image(15, pos, anchor=tk.NW, image=photo)
                             self.sidebar_canvas.create_text(
                                 15, pos + thumb_h + 4,
                                 text=f"Page {i + 1}",
@@ -946,7 +1118,6 @@ class ComicReaderWindow(tk.Toplevel):
                                 fill=self.text_color,
                                 font=("Segoe UI", 8),
                             )
-                            # Bind click
                             self.sidebar_canvas.tag_bind(item, "<Button-1>", lambda e, p_i=i: self.jump_to_page(p_i))
 
                     self.after(0, _draw)
@@ -957,77 +1128,169 @@ class ComicReaderWindow(tk.Toplevel):
                 if self.sidebar_canvas.winfo_exists():
                     self.sidebar_canvas.configure(scrollregion=(0, 0, 160, total_h))
 
-            self.after(0, _update_scroll)
+            if self.winfo_exists():
+                self.after(0, _update_scroll)
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    # --- Photoshop & Clip Studio Integration ---
+    # --- Smooth AI Page Upscaler ---
 
-    def _export_current_to_temp_pdf(self) -> Path:
-        """Exports the active page to a standalone .pdf specifically for Photoshop."""
-        if self.pdf_doc and self.book_source.suffix.lower() == ".pdf" and self.book_source.is_file():
-            return dnd_helper.export_page_as_single_pdf(
-                (self.book_source, self.current_page),
-                self.current_page + 1,
-                self.book_source.stem,
-            )
+    def _show_upscale_menu(self, event):
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(
+            label="✨ Smooth Artbook 2x (Anti-Aliased, Zero Halos)",
+            command=lambda: self._run_upscale_preset(scale=2, mode="smooth"),
+        )
+        menu.add_command(
+            label="🖋️ Crisp Line-Art / Manga 2x",
+            command=lambda: self._run_upscale_preset(scale=2, mode="anime_crisp"),
+        )
+        menu.add_command(
+            label="🔬 Ultra Smooth 4x Super-Resolution",
+            command=lambda: self._run_upscale_preset(scale=4, mode="smooth"),
+        )
+        menu.add_separator()
+        menu.add_checkbutton(
+            label="⚡ Auto-Upscale Pages While Reading",
+            variable=self.auto_upscale_var,
+            command=self._on_toggle_auto_upscale,
+        )
+        menu.add_command(
+            label="↩ Reset Current Page to Original",
+            command=self._reset_current_upscale,
+        )
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def _on_toggle_auto_upscale(self):
+        if self.auto_upscale_var.get():
+            pages = self.get_pages_for_current_view()
+            self._maybe_auto_upscale(pages)
+            self.lbl_footer.config(text="⚡ Auto-Upscale enabled: pages will smoothly enhance in the background.")
         else:
-            img = self._get_page_pil_image(self.current_page)
-            return dnd_helper.export_page_as_single_pdf(
-                img,
-                self.current_page + 1,
-                self.book_source.stem,
-            )
+            self.lbl_footer.config(text="Auto-Upscale disabled.")
 
-    # --- AI Page Upscaler ---
+    def _reset_current_upscale(self):
+        for p in self.get_pages_for_current_view():
+            self._upscale_bypass.add(p)
+        self.render_current_view()
+        self.lbl_footer.config(text="Showing original un-upscaled page resolution.")
+
+    def _run_upscale_preset(self, scale: int, mode: str):
+        self.upscale_scale = scale
+        self.upscale_mode = mode
+        pages = self.get_pages_for_current_view()
+        for p in pages:
+            self._upscaled_cache.pop(p, None)
+            self._upscale_bypass.discard(p)
+        self._start_upscale_for_pages(pages, prefetch_only=False)
 
     def upscale_current_page(self):
-        """Enhances/upscales current page using AI/adaptive high-fidelity line-art super resolution."""
-        img = self._get_page_pil_image(self.current_page)
-        if not img:
+        """Toggles or runs smooth upscaling for all visible page(s) in the current view."""
+        pages = self.get_pages_for_current_view()
+        if not pages:
             return
 
-        self.btn_upscale.config(text="⏳ Enhancing...", state=tk.DISABLED)
-        self.lbl_footer.config(text=f"✨ AI Upscaling Page {self.current_page + 1} (sharpening line-art & denoising)...")
-        self.update_idletasks()
+        # Toggle between upscaled and original for instant A/B visual comparison
+        if all(p in self._upscaled_cache for p in pages):
+            if any(p in self._upscale_bypass for p in pages):
+                for p in pages:
+                    self._upscale_bypass.discard(p)
+                self.render_current_view()
+                self.lbl_footer.config(text="✨ Restored cached smooth upscaled view.")
+            else:
+                for p in pages:
+                    self._upscale_bypass.add(p)
+                self.render_current_view()
+                self.lbl_footer.config(text="Showing original page (click ✨ Smooth Upscale again to re-apply).")
+            return
 
-        current_idx = self.current_page
+        for p in pages:
+            self._upscale_bypass.discard(p)
+        self._start_upscale_for_pages(pages, prefetch_only=False)
+
+    def _maybe_auto_upscale(self, visible_pages: List[int]):
+        needed = [p for p in visible_pages if p not in self._upscaled_cache and p not in self._upscaling_in_flight and p not in self._upscale_bypass]
+        if needed:
+            self._start_upscale_for_pages(needed, prefetch_only=False)
+        else:
+            # Prefetch next page quietly in background
+            nxt = max(visible_pages) + 1
+            if nxt < self.total_pages and nxt not in self._upscaled_cache and nxt not in self._upscaling_in_flight:
+                self._start_upscale_for_pages([nxt], prefetch_only=True)
+
+    def _start_upscale_for_pages(self, target_pages: List[int], prefetch_only: bool = False):
+        raw_inputs: List[Tuple[int, Image.Image]] = []
+        for p in target_pages:
+            if p in self._upscaling_in_flight:
+                continue
+            raw_im = self._get_raw_page_pil_image(p)
+            if raw_im is not None:
+                self._upscaling_in_flight.add(p)
+                raw_inputs.append((p, raw_im.copy()))
+
+        if not raw_inputs:
+            return
+
+        if not prefetch_only:
+            self.btn_upscale.config(text="⏳ Upscaling...", state=tk.DISABLED)
+            label_pages = ", ".join(str(p + 1) for p, _ in raw_inputs)
+            self.lbl_footer.config(
+                text=f"✨ Smoothly upscaling Page {label_pages} ({self.upscale_scale}x {self.upscale_mode})..."
+            )
+            self.update_idletasks()
+
+        scale = self.upscale_scale
+        mode = self.upscale_mode
 
         def _worker():
-            try:
-                enhanced = upscale_helper.upscale_page_image(img, scale=2)
-                if not hasattr(self, "_upscaled_cache"):
-                    self._upscaled_cache = {}
-                self._upscaled_cache[current_idx] = enhanced
-                if self.winfo_exists():
-                    self.after(0, lambda: self._on_upscale_finished(current_idx, enhanced))
-            except Exception as err:
-                if self.winfo_exists():
-                    self.after(0, lambda: self._on_upscale_error(str(err)))
+            last_dims = None
+            err_text = None
+            for p_idx, src_im in raw_inputs:
+                try:
+                    enhanced = upscale_helper.upscale_page_image(src_im, scale=scale, model_name=mode)
+                    self._upscaled_cache[p_idx] = enhanced
+                    last_dims = enhanced.size
+                except Exception as err:
+                    err_text = str(err)
+                finally:
+                    src_im.close()
+                    self._upscaling_in_flight.discard(p_idx)
+
+            if self.winfo_exists():
+                self.after(
+                    0,
+                    lambda d=last_dims, e=err_text, pf=prefetch_only: self._on_upscale_finished(d, e, pf),
+                )
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_upscale_finished(self, page_idx: int, enhanced_img: Image.Image):
-        self.btn_upscale.config(text="✨ AI Upscale", state=tk.NORMAL)
-        if self.current_page == page_idx:
-            self.render_current_view()
-        self.lbl_footer.config(text=f"✨ Page {page_idx + 1} successfully upscaled to {enhanced_img.width}x{enhanced_img.height}!")
-
-    def _on_upscale_error(self, err_msg: str):
-        self.btn_upscale.config(text="✨ AI Upscale", state=tk.NORMAL)
-        self.lbl_footer.config(text=f"Upscale notice: {err_msg}")
+    def _on_upscale_finished(
+        self,
+        dims: Optional[Tuple[int, int]],
+        err_msg: Optional[str],
+        prefetch_only: bool,
+    ):
+        if err_msg and not prefetch_only:
+            self.lbl_footer.config(text=f"Upscale notice: {err_msg}")
+        elif dims and not prefetch_only:
+            self.lbl_footer.config(
+                text=f"✨ Smoothly upscaled to {dims[0]}x{dims[1]} ({self.upscale_scale}x {self.upscale_mode})! Ctrl+Wheel to inspect."
+            )
+        self.render_current_view()
 
     # --- Text to Speech (TTS) Narration ---
 
     def toggle_tts(self):
-        """Toggles offline Text-to-Speech narration of the active page."""
         if hasattr(self, "narrator") and self.narrator and self.narrator.is_speaking:
             self.narrator.stop()
-            self.btn_tts.config(text="🔊 Read Aloud", bg="#d29922" if self.dark_mode else "#bf8700", fg="black" if self.dark_mode else "white")
+            self.btn_tts.config(
+                text="🔊 TTS",
+                bg="#d29922" if self.dark_mode else "#bf8700",
+                fg="black" if self.dark_mode else "white",
+            )
             self.lbl_footer.config(text="TTS Narration stopped.")
             return
 
-        # Extract text from current page(s)
         text = ""
         if self.pdf_doc:
             text = tts_helper.extract_text_from_pdf_page(self.pdf_doc, self.current_page)
@@ -1037,12 +1300,11 @@ class ComicReaderWindow(tk.Toplevel):
                     text = f"{text}. {text2}"
 
         if not text.strip():
-            # Scanned artbook or raw comic without text layer: attempt OCR if available
             try:
                 import translator
                 img = self._get_page_pil_image(self.current_page)
-                if img and hasattr(translator, "detect_text_bubbles"):
-                    bubbles = translator.detect_text_bubbles(img)
+                if img and hasattr(translator, "ocr_detect_boxes"):
+                    bubbles = translator.ocr_detect_boxes(img)
                     text = " ".join([b.get("text", "") for b in bubbles if b.get("text")])
             except Exception:
                 pass
@@ -1050,7 +1312,7 @@ class ComicReaderWindow(tk.Toplevel):
         if not text.strip():
             text = f"Page {self.current_page + 1}. No embedded text found on this page."
 
-        self.btn_tts.config(text="⏹ Stop TTS", bg="#d73a49", fg="white")
+        self.btn_tts.config(text="⏹ Stop", bg="#d73a49", fg="white")
         self.lbl_footer.config(text=f"🔊 Reading Page {self.current_page + 1} aloud...")
 
         def _on_page_finished():
@@ -1061,30 +1323,131 @@ class ComicReaderWindow(tk.Toplevel):
         self.narrator.speak_text(text, page_num=self.current_page + 1)
 
     def _on_tts_page_finished(self):
-        self.btn_tts.config(text="🔊 Read Aloud", bg="#d29922" if self.dark_mode else "#bf8700", fg="black" if self.dark_mode else "white")
-        # Auto-flip to next page if enabled
+        self.btn_tts.config(
+            text="🔊 TTS",
+            bg="#d29922" if self.dark_mode else "#bf8700",
+            fg="black" if self.dark_mode else "white",
+        )
         if getattr(self, "tts_auto_flip_var", None) and self.tts_auto_flip_var.get():
             if self.current_page < self.total_pages - 1:
                 self.next_page()
-                # Continue narration on the next page
                 self.after(350, self.toggle_tts)
+
+    # --- External Creative App Integration (Aseprite, Photoshop, Clip Studio) ---
+
+    def _show_canvas_context_menu(self, event):
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="👾 Import Page to Aseprite (PNG)", command=self.open_current_in_aseprite)
+        menu.add_command(label="🎨 Open Page in Photoshop (PDF)", command=self.open_current_in_photoshop)
+        menu.add_command(label="🖌️ Open Page in Clip Studio Paint (PDF)", command=self.open_current_in_clip_studio)
+        menu.add_command(label="📋 Copy Page Image to Clipboard (Ctrl+C)", command=self.copy_page_to_clipboard)
+        menu.add_separator()
+        menu.add_command(
+            label="✨ Smooth Upscale Page 2x",
+            command=lambda: self._run_upscale_preset(scale=2, mode="smooth"),
+        )
+        menu.add_command(
+            label="🖋️ Crisp Line-Art Upscale 2x",
+            command=lambda: self._run_upscale_preset(scale=2, mode="anime_crisp"),
+        )
+        menu.add_command(
+            label="↩ Reset Page to Original Resolution",
+            command=self._reset_current_upscale,
+        )
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def _export_current_to_temp_pdf(self) -> Path:
+        """Exports the active page to a standalone .pdf specifically for Photoshop / CSP."""
+        p_idx = self.current_page
+        # If page was AI-upscaled, export the upscaled image!
+        if p_idx in self._upscaled_cache and p_idx not in self._upscale_bypass:
+            return dnd_helper.export_page_as_single_pdf(
+                self._upscaled_cache[p_idx],
+                p_idx + 1,
+                self.book_source.stem,
+            )
+        if self.pdf_doc and self.book_source.suffix.lower() == ".pdf" and self.book_source.is_file():
+            return dnd_helper.export_page_as_single_pdf(
+                (self.book_source, p_idx),
+                p_idx + 1,
+                self.book_source.stem,
+            )
+        img = self._get_page_pil_image(p_idx)
+        return dnd_helper.export_page_as_single_pdf(img, p_idx + 1, self.book_source.stem)
+
+    def _export_current_to_temp_pngs(self) -> List[Path]:
+        """Exports active page(s) in current view to lossless .png files for Aseprite."""
+        pages = self.get_pages_for_current_view() or [self.current_page]
+        out_paths: List[Path] = []
+        for p_idx in pages:
+            if p_idx in self._upscaled_cache and p_idx not in self._upscale_bypass:
+                png_p = dnd_helper.export_page_as_png(
+                    self._upscaled_cache[p_idx],
+                    page_number=p_idx + 1,
+                    book_title=self.book_source.stem,
+                )
+            elif self.pdf_doc and self.book_source.suffix.lower() == ".pdf" and self.book_source.is_file():
+                png_p = dnd_helper.export_page_as_png(
+                    (self.book_source, p_idx),
+                    page_number=p_idx + 1,
+                    book_title=self.book_source.stem,
+                    dpi=300,
+                )
+            else:
+                img = self._get_page_pil_image(p_idx)
+                png_p = dnd_helper.export_page_as_png(
+                    img,
+                    page_number=p_idx + 1,
+                    book_title=self.book_source.stem,
+                )
+            out_paths.append(png_p)
+        return out_paths
+
+    def open_current_in_aseprite(self):
+        """Exports active page(s) as lossless PNG and opens directly in Aseprite."""
+        try:
+            png_paths = self._export_current_to_temp_pngs()
+            ok, msg = dnd_helper.open_images_in_aseprite(png_paths)
+            if ok:
+                self.lbl_footer.config(text=f"👾 {msg}")
+            else:
+                messagebox.showinfo("Aseprite Export", msg, parent=self)
+        except Exception as err:
+            messagebox.showerror("Aseprite Import Error", str(err), parent=self)
 
     def open_current_in_photoshop(self):
         """One-click launches current page directly into Adobe Photoshop as a PDF."""
         try:
             pdf_path = self._export_current_to_temp_pdf()
             dnd_helper.open_pdf_in_photoshop(pdf_path)
-            self.lbl_footer.config(text=f"Opened Page {self.current_page + 1} in Photoshop (PDF).")
+            self.lbl_footer.config(text=f"🎨 Opened Page {self.current_page + 1} in Photoshop (PDF).")
         except Exception as err:
-            messagebox.showerror("Photoshop Error", str(err))
+            messagebox.showerror("Photoshop Error", str(err), parent=self)
+
+    def open_current_in_clip_studio(self):
+        """One-click launches current page directly into Clip Studio Paint as a PDF."""
+        try:
+            pdf_path = self._export_current_to_temp_pdf()
+            dnd_helper.open_pdf_in_clip_studio(pdf_path)
+            self.lbl_footer.config(text=f"🖌️ Opened Page {self.current_page + 1} in Clip Studio Paint (PDF).")
+        except Exception as err:
+            messagebox.showerror("Clip Studio Error", str(err), parent=self)
 
     def drag_current_page_to_photoshop(self):
-        """Initiates Windows OLE drag drop with a single-page PDF for Photoshop."""
+        """Initiates Windows OLE drag drop with a single-page PDF for Photoshop/CSP."""
         try:
             pdf_path = self._export_current_to_temp_pdf()
             dnd_helper.start_file_drag([str(pdf_path)])
         except Exception as err:
             print(f"Error during drag to Photoshop: {err}", file=sys.stderr)
+
+    def drag_current_page_as_png(self):
+        """Initiates Windows OLE drag drop with lossless PNG(s) for Aseprite / raster editors."""
+        try:
+            png_paths = self._export_current_to_temp_pngs()
+            dnd_helper.start_file_drag([str(p) for p in png_paths])
+        except Exception as err:
+            print(f"Error during PNG drag: {err}", file=sys.stderr)
 
     def copy_page_to_clipboard(self):
         """Copies current page image to clipboard."""
@@ -1093,23 +1456,27 @@ class ComicReaderWindow(tk.Toplevel):
                 import win32clipboard
                 output = io.BytesIO()
                 self.cached_page_image.convert("RGB").save(output, "BMP")
-                data = output.getvalue()[14:]  # Remove 14 byte BMP header for DIB
+                data = output.getvalue()[14:]
                 output.close()
                 win32clipboard.OpenClipboard()
                 win32clipboard.EmptyClipboard()
                 win32clipboard.SetClipboardData(win32clipboard.CF_DIB, data)
                 win32clipboard.CloseClipboard()
-                self.lbl_footer.config(text="Page image copied to clipboard (Ctrl+V into Photoshop/CSP)!")
+                self.lbl_footer.config(text="Page image copied to clipboard (Ctrl+V into Aseprite/Photoshop/CSP)!")
             except Exception as e:
                 self.lbl_footer.config(text=f"Clipboard: {e}")
 
     # --- Book Editor Link ---
 
     def open_book_editor(self):
-        """Launches BookEditorWindow to rearrange pages, set cover, or drop in photos."""
         if BookEditorWindow:
             def _on_save(new_target_path):
-                # Reload reader with updated PDF
+                if self.pdf_doc:
+                    try:
+                        self.pdf_doc.close()
+                    except Exception:
+                        pass
+                    self.pdf_doc = None
                 self.book_source = new_target_path
                 self._load_book()
 
@@ -1137,19 +1504,17 @@ class ComicReaderWindow(tk.Toplevel):
                 self._temp_cleanup_dir.cleanup()
             except Exception:
                 pass
+        self._raw_page_cache.clear()
+        self._upscaled_cache.clear()
+        self._sidebar_photos.clear()
         self.destroy()
         if self.master and isinstance(self.master, tk.Tk):
             try:
-                # Only destroy root if it was an invisible standalone launcher root
                 if not self.master.winfo_viewable():
                     self.master.destroy()
             except Exception:
                 pass
 
-
-# ======================================================================
-# Standalone CLI / Windows "Open With" Entrypoint
-# ======================================================================
 
 if __name__ == "__main__":
     import argparse
@@ -1162,7 +1527,6 @@ if __name__ == "__main__":
     parser.add_argument("--light", action="store_true", help="Force light mode theme")
     args = parser.parse_args()
 
-    # Load persistent settings
     dark_mode = True
     settings_path = SCRIPT_DIR / "settings.json"
     if settings_path.is_file():

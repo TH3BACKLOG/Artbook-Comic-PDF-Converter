@@ -313,28 +313,32 @@ def prepare_pillow_image(image_path: Path) -> Image.Image | None:
     """
     Opens an image, corrects EXIF orientation, and ensures compatibility with PDF.
     Transparent images (RGBA / P) are composited onto a pure white background.
+    Always closes the underlying file handle immediately to prevent Windows file locks.
     Returns None if the image file is corrupt or unreadable.
     """
     try:
-        img = Image.open(image_path)
-        img.load()
-        
-        # Auto-orient based on EXIF tag (e.g. scanned books or phone photos)
-        try:
-            img = ImageOps.exif_transpose(img)
-        except Exception:
-            pass
+        with Image.open(image_path) as raw_img:
+            raw_img.load()
+            try:
+                img = ImageOps.exif_transpose(raw_img)
+            except Exception:
+                img = raw_img.copy()
+            if img is raw_img:
+                img = raw_img.copy()
 
         # Handle color channels
         if img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info):
             rgba = img.convert('RGBA')
-            # Create pure white background
             bg = Image.new('RGB', rgba.size, (255, 255, 255))
             bg.paste(rgba, mask=rgba.split()[3])
+            rgba.close()
+            img.close()
             return bg
         elif img.mode != 'RGB':
-            return img.convert('RGB')
-        
+            rgb = img.convert('RGB')
+            img.close()
+            return rgb
+
         return img
     except Exception as e:
         print(f"  [!] Skipping unreadable/corrupt image '{image_path.name}': {e}")
@@ -433,11 +437,49 @@ def is_pdf_already_300_dpi(pdf_path: Path, threshold_dpi: int = 295) -> tuple[bo
     return False, f"{est_dpi} DPI" if est_dpi else "Standard resolution"
 
 
+def _windows_recycle_bin_fallback(resolved: Path) -> bool:
+    """Native Windows SHFileOperationW Recycle Bin fallback if send2trash is unavailable."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class SHFILEOPSTRUCTW(ctypes.Structure):
+            _fields_ = [
+                ("hwnd", wintypes.HWND),
+                ("wFunc", wintypes.UINT),
+                ("pFrom", wintypes.LPCWSTR),
+                ("pTo", wintypes.LPCWSTR),
+                ("fFlags", wintypes.WORD),
+                ("fAnyOperationsAborted", wintypes.BOOL),
+                ("hNameMappings", ctypes.c_void_p),
+                ("lpszProgressTitle", wintypes.LPCWSTR),
+            ]
+
+        FO_DELETE = 0x0003
+        FOF_SILENT = 0x0004
+        FOF_NOCONFIRMATION = 0x0010
+        FOF_ALLOWUNDO = 0x0040
+        FOF_NOERRORUI = 0x0400
+
+        op = SHFILEOPSTRUCTW()
+        op.hwnd = None
+        op.wFunc = FO_DELETE
+        op.pFrom = str(resolved) + "\0\0"
+        op.pTo = None
+        op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT
+        res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+        return res == 0 and not op.fAnyOperationsAborted
+    except Exception:
+        return False
+
+
 def safe_delete_path(target: Path, to_trash: bool = True) -> tuple[bool, str]:
     """
     Safely deletes a file or directory with built-in safety guards.
-    Sends to Windows Recycle Bin if `to_trash=True` and `send2trash` is installed,
-    otherwise permanently deletes.
+    Sends to Windows Recycle Bin if `to_trash=True` (via `send2trash` or native Windows Shell API),
+    and only permanently deletes when `to_trash=False` is explicitly requested.
     Returns (success: bool, message: str).
     """
     try:
@@ -447,17 +489,21 @@ def safe_delete_path(target: Path, to_trash: bool = True) -> tuple[bool, str]:
 
         # Safety guards: Never delete system, drive root, or protected workspace folders
         protected_names = {
-            "Books", "0. Artbook-Comic-PDF-Converter", "0. Needs Conversion", 
+            "Books", "0. Books", "0. Artbook-Comic-PDF-Converter", "0. Needs Conversion",
             "0. output", "0. Translated", "Windows", "Program Files", "System32",
             "Desktop", "Documents", "Downloads"
         }
         if resolved == resolved.parent or resolved.name in protected_names or resolved.name.startswith(".git"):
             return False, f"Safety guard prevented deletion of protected target: {resolved.name}"
 
-        # Check if in recycle bin mode
-        if to_trash and HAS_SEND2TRASH:
-            send2trash.send2trash(str(resolved))
-            return True, f"Moved to Recycle Bin: {resolved.name}"
+        # Recycle bin mode (never silently permanently delete when to_trash=True)
+        if to_trash:
+            if HAS_SEND2TRASH:
+                send2trash.send2trash(str(resolved))
+                return True, f"Moved to Recycle Bin: {resolved.name}"
+            if _windows_recycle_bin_fallback(resolved):
+                return True, f"Moved to Recycle Bin: {resolved.name}"
+            return False, f"Recycle Bin unavailable; refused permanent deletion of: {resolved.name}"
         else:
             if resolved.is_dir():
                 shutil.rmtree(resolved)
@@ -1235,6 +1281,13 @@ def convert_pdf_to_high_dpi(
                 page_callback(1, 1, f"Notice: Already {target_dpi} DPI ({reason})")
             return pdf_path
 
+    est_src_dpi = get_pdf_estimated_dpi(pdf_path)
+    apply_smooth_refinement = bool(est_src_dpi is None or est_src_dpi < 220)
+    try:
+        import upscale_helper as _upscale_mod
+    except ImportError:
+        _upscale_mod = None
+
     doc = pdfium.PdfDocument(str(pdf_path))
     total_pages = len(doc)
     if total_pages == 0:
@@ -1268,11 +1321,22 @@ def convert_pdf_to_high_dpi(
                 else:
                     print_cli_progress_bar(page_num, total_pages, prefix=f"Re-rendering {target_dpi} DPI: ")
 
-                # Render page at 300 DPI
+                # Render page at 300 DPI and apply smooth anti-aliased refinement for low-DPI scans
                 page_img = doc[idx].render(scale=scale).to_pil()
+                if apply_smooth_refinement and _upscale_mod is not None:
+                    try:
+                        refined = _upscale_mod.enhance_comic_page(
+                            page_img, scale=1.0, denoise=True, sharpen_lines=True, mode="smooth"
+                        )
+                        page_img.close()
+                        page_img = refined
+                    except Exception:
+                        pass
                 img_path = temp_dir / f"page_{idx:05d}.jpg"
                 save_q = 98 if quality >= 95 else quality
-                page_img.convert("RGB").save(img_path, "JPEG", quality=save_q, subsampling=0)
+                rgb_out = page_img.convert("RGB")
+                rgb_out.save(img_path, "JPEG", quality=save_q, subsampling=0)
+                rgb_out.close()
                 rendered_image_paths.append(img_path)
                 page_img.close()
 

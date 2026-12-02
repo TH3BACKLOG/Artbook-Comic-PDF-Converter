@@ -8,6 +8,11 @@ if not exist "%~dp0logs" mkdir "%~dp0logs"
 set "LOG_FILE=%~dp0logs\error.log"
 set "STARTUP_LOG=%~dp0logs\startup.log"
 
+:: Auto-trim oversized error.log (> 10 MB) on fresh launch
+if exist "%LOG_FILE%" (
+    for %%A in ("%LOG_FILE%") do if %%~zA GTR 10485760 break > "%LOG_FILE%" 2>nul
+)
+
 echo ====================================================================== >> "%STARTUP_LOG%"
 echo [%DATE% %TIME%] start.bat initiated. >> "%STARTUP_LOG%"
 
@@ -68,14 +73,14 @@ exit /b 1
 echo [%DATE% %TIME%] Using Python interpreter: %PY_CMD% >> "%STARTUP_LOG%"
 
 :: Check dependencies
-%PY_CMD% -c "import PIL, pypdfium2" >nul 2>&1
+%PY_CMD% -c "import PIL, pypdfium2, img2pdf, send2trash, windnd" >nul 2>&1
 if not errorlevel 1 goto :LAUNCH_GUI
 
-echo [*] Installing missing packages (Pillow, pypdfium2)...
-echo [%DATE% %TIME%] Installing Pillow and pypdfium2... >> "%STARTUP_LOG%"
-%PY_CMD% -m pip install pillow pypdfium2 >> "%STARTUP_LOG%" 2>&1
+echo [*] Installing missing packages (Pillow, pypdfium2, img2pdf, send2trash, windnd, py7zr)...
+echo [%DATE% %TIME%] Installing core packages... >> "%STARTUP_LOG%"
+%PY_CMD% -m pip install pillow pypdfium2 img2pdf send2trash windnd py7zr >> "%STARTUP_LOG%" 2>&1
 
-:: Verify dependencies
+:: Verify core dependencies
 %PY_CMD% -c "import PIL, pypdfium2" >nul 2>&1
 if not errorlevel 1 goto :LAUNCH_GUI
 

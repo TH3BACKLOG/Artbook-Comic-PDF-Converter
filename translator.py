@@ -13,16 +13,14 @@ Translation Engines Supported:
 
 import os
 import io
-import re
 import json
 import base64
-import textwrap
 import tempfile
 import threading
 import urllib.request
 import urllib.parse
 from pathlib import Path
-from PIL import Image, ImageOps, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont
 import numpy as np
 
 # Disable decompression bomb limits for large scans / foldouts
@@ -164,10 +162,14 @@ def ocr_detect_boxes(image_input, src_lang: str = 'ja') -> list[dict]:
     """
     boxes = []
 
-    # Prepare image and array
+    # Prepare image and array (close file handle immediately on Windows)
+    opened_from_disk = False
     if isinstance(image_input, (str, Path)):
         img_path = Path(image_input)
-        img = Image.open(img_path)
+        with Image.open(img_path) as raw_im:
+            raw_im.load()
+            img = raw_im.copy()
+        opened_from_disk = True
         easyocr_target = str(img_path)
     elif isinstance(image_input, Image.Image):
         img = image_input
@@ -175,54 +177,65 @@ def ocr_detect_boxes(image_input, src_lang: str = 'ja') -> list[dict]:
     else:
         return []
 
-    # 1. Try EasyOCR if available
-    global _easyocr_reader
-    if HAS_EASYOCR:
-        try:
-            if _easyocr_reader is None:
-                _easyocr_reader = easyocr.Reader(['ja', 'en'], gpu=False)
-            results = _easyocr_reader.readtext(easyocr_target)
-            for bbox, text, conf in results:
-                if not text.strip() or conf < 0.2:
-                    continue
-                xs = [pt[0] for pt in bbox]
-                ys = [pt[1] for pt in bbox]
-                x0, y0, x1, y1 = int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys))
-                boxes.append({
-                    'box': (x0, y0, x1, y1),
-                    'text': text.strip(),
-                    'confidence': float(conf)
-                })
-            if boxes:
-                return boxes
-        except Exception:
-            pass
+    try:
+        # 1. Try EasyOCR if available
+        global _easyocr_reader
+        if HAS_EASYOCR:
+            try:
+                if _easyocr_reader is None:
+                    _easyocr_reader = easyocr.Reader(['ja', 'en'], gpu=False)
+                results = _easyocr_reader.readtext(easyocr_target)
+                for bbox, text, conf in results:
+                    if not text.strip() or conf < 0.2:
+                        continue
+                    xs = [pt[0] for pt in bbox]
+                    ys = [pt[1] for pt in bbox]
+                    x0, y0, x1, y1 = int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys))
+                    boxes.append({
+                        'box': (x0, y0, x1, y1),
+                        'text': text.strip(),
+                        'confidence': float(conf)
+                    })
+                if boxes:
+                    return boxes
+            except Exception:
+                pass
 
-    # 2. Try Pytesseract if available
-    if HAS_PYTESSERACT:
-        try:
-            tess_lang = 'jpn' if src_lang == 'ja' else 'eng'
-            data = pytesseract.image_to_data(img, lang=tess_lang, output_type=pytesseract.Output.DICT)
-            n_boxes = len(data['text'])
-            for i in range(n_boxes):
-                text = data['text'][i].strip()
-                conf = int(data['conf'][i])
-                if not text or conf < 30:
-                    continue
-                x, y, w, h = data['left'][i], data['top'][i], data['width'][i], data['height'][i]
-                if w < 10 or h < 10:
-                    continue
-                boxes.append({
-                    'box': (x, y, x + w, y + h),
-                    'text': text,
-                    'confidence': conf / 100.0
-                })
-            if boxes:
-                return boxes
-        except Exception:
-            pass
+        # 2. Try Pytesseract if available
+        if HAS_PYTESSERACT:
+            try:
+                tess_lang = 'jpn' if src_lang == 'ja' else 'eng'
+                data = pytesseract.image_to_data(img, lang=tess_lang, output_type=pytesseract.Output.DICT)
+                n_boxes = len(data['text'])
+                for i in range(n_boxes):
+                    text = data['text'][i].strip()
+                    conf = int(data['conf'][i])
+                    if not text or conf < 30:
+                        continue
+                    x, y, w, h = data['left'][i], data['top'][i], data['width'][i], data['height'][i]
+                    if w < 10 or h < 10:
+                        continue
+                    boxes.append({
+                        'box': (x, y, x + w, y + h),
+                        'text': text,
+                        'confidence': conf / 100.0
+                    })
+                if boxes:
+                    return boxes
+            except Exception:
+                pass
+    finally:
+        if opened_from_disk:
+            try:
+                img.close()
+            except Exception:
+                pass
 
     return boxes
+
+
+# Alias for reader TTS OCR fallback
+detect_text_bubbles = ocr_detect_boxes
 
 
 def sample_background_color(img: Image.Image, box: tuple[int, int, int, int]) -> tuple[int, int, int]:
@@ -291,10 +304,6 @@ def fit_and_draw_text(
     max_font_size = min(36, max(9, bh - 4))
     for fsize in range(max_font_size, 7, -2):
         font = get_available_font(size=fsize, bold=True)
-        # Estimate characters per line
-        sample_w = font.getbbox("M")[2] - font.getbbox("M")[0]
-        c_per_line = max(1, int(avail_w / max(1, sample_w * 0.9)))
-        
         words = text.split()
         lines = []
         cur_line = []
@@ -446,7 +455,9 @@ def translate_and_typeset_image(
     and returns the modified scanlated Image.
     """
     if isinstance(image_input, (str, Path)):
-        img = Image.open(image_input)
+        with Image.open(image_input) as raw_im:
+            raw_im.load()
+            img = raw_im.copy()
     elif isinstance(image_input, Image.Image):
         img = image_input.copy()
     else:

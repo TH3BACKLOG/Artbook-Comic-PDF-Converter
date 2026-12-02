@@ -1,39 +1,50 @@
 #!/usr/bin/env python3
 """
-Drag-and-Drop and External App Integration Helper for Artbook & Comic PDF Converter.
+Drag-and-Drop and External Creative App Integration Helper for Artbook & Comic PDF Converter.
 
 Features:
 1. Inbound Drop Target: Allows users to drag and drop external photos (JPG, PNG, WEBP, etc.)
-   from Windows File Explorer directly onto the visual page editor window or PDF reader.
-2. Outbound OLE Drag Source: Allows dragging a page directly from the reader/editor into Photoshop
-   or Clip Studio Paint as a standalone PDF document.
-3. Direct App Launch: Auto-detects Photoshop (e.g. Adobe Photoshop 2025) and Clip Studio Paint
-   and provides one-click launching of single-page PDFs.
-4. Single-Page PDF Extraction: Ultra-fast extraction of any page into a temporary or saved PDF.
+   and PDFs from Windows File Explorer directly onto the main GUI, visual page editor, or reader.
+2. Outbound OLE Drag Source: Allows dragging pages directly from the reader/editor into Photoshop,
+   Clip Studio Paint (as PDF), or Aseprite (as lossless PNG).
+3. Direct Creative App Launch: Auto-detects Adobe Photoshop, Clip Studio Paint, and Aseprite
+   (Standalone, Steam across drives, and Windows Registry) for one-click page/image importing.
+4. Safe Asset Export: Extracts pages to temporary single-page PDFs or lossless PNGs so original
+   library scans are never accidentally overwritten.
 """
 
+import io
 import os
-import sys
-import tempfile
+import re
+import shutil
+import string
 import struct
 import subprocess
+import sys
+import tempfile
 import threading
-from pathlib import Path
-from typing import Callable, List, Optional, Union
 import ctypes
 from ctypes import wintypes
-import io
+from pathlib import Path
+from typing import Callable, List, Optional, Tuple, Union
 from PIL import Image
+
+# Allow large artbook foldouts without DecompressionBombWarning
+Image.MAX_IMAGE_PIXELS = None
 
 # Import COM and Windows libraries if available
 try:
-    import win32gui
     import win32con
     import pythoncom
     from win32com.server import util
     WIN32_AVAILABLE = True
 except ImportError:
     WIN32_AVAILABLE = False
+
+try:
+    import winreg
+except ImportError:
+    winreg = None
 
 try:
     import windnd
@@ -51,15 +62,22 @@ try:
 except ImportError:
     img2pdf = None
 
-# Windows shell32 signatures for DragAcceptFiles and DragQueryFile
+# Windows shell32 & user32 signatures (64-bit pointer safe)
 shell32 = ctypes.windll.shell32
+user32 = ctypes.windll.user32
+
+shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
+shell32.DragAcceptFiles.restype = None
 shell32.DragQueryFileW.argtypes = [wintypes.HANDLE, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
 shell32.DragQueryFileW.restype = wintypes.UINT
 shell32.DragFinish.argtypes = [wintypes.HANDLE]
 shell32.DragFinish.restype = None
 
+LRESULT = ctypes.c_ssize_t
+
 # Known executable locations
 COMMON_PHOTOSHOP_PATHS = [
+    r"C:\Program Files\Adobe\Adobe Photoshop 2026\Photoshop.exe",
     r"C:\Program Files\Adobe\Adobe Photoshop 2025\Photoshop.exe",
     r"C:\Program Files\Adobe\Adobe Photoshop 2024\Photoshop.exe",
     r"C:\Program Files\Adobe\Adobe Photoshop 2023\Photoshop.exe",
@@ -74,6 +92,13 @@ COMMON_CSP_PATHS = [
     r"C:\Program Files (x86)\CELSYS\CLIP STUDIO 1.5\CLIP STUDIO PAINT\CLIPStudioPaint.exe",
 ]
 
+COMMON_ASEPRITE_PATHS = [
+    r"C:\Program Files\Aseprite\Aseprite.exe",
+    r"C:\Program Files (x86)\Aseprite\Aseprite.exe",
+    r"C:\Program Files (x86)\Steam\steamapps\common\Aseprite\Aseprite.exe",
+    r"C:\Program Files\Steam\steamapps\common\Aseprite\Aseprite.exe",
+]
+
 
 def find_photoshop_path() -> Optional[Path]:
     """Finds the local Photoshop executable path if installed."""
@@ -81,7 +106,6 @@ def find_photoshop_path() -> Optional[Path]:
         p = Path(path_str)
         if p.exists() and p.is_file():
             return p
-    # Search in Program Files\Adobe for any Photoshop.exe
     for base in [r"C:\Program Files\Adobe", r"C:\Program Files (x86)\Adobe"]:
         b = Path(base)
         if b.exists():
@@ -106,6 +130,78 @@ def find_clip_studio_path() -> Optional[Path]:
     return None
 
 
+def find_aseprite_path() -> Optional[Path]:
+    """
+    Finds the local Aseprite executable path across:
+    1. PATH / shutil.which
+    2. Standard standalone & Steam install locations (across available drive letters)
+    3. LocalAppData user installs
+    4. Windows Registry (AsepriteFile file association & Steam App 431730)
+    """
+    which_hit = shutil.which("aseprite") or shutil.which("Aseprite")
+    if which_hit and Path(which_hit).is_file():
+        return Path(which_hit)
+
+    candidates = list(COMMON_ASEPRITE_PATHS)
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.append(str(Path(local_app) / "Programs" / "Aseprite" / "Aseprite.exe"))
+        candidates.append(str(Path(local_app) / "Aseprite" / "Aseprite.exe"))
+
+    # Probe SteamLibrary folders across mounted drive letters
+    for letter in string.ascii_uppercase:
+        drive_root = f"{letter}:\\"
+        if os.path.exists(drive_root):
+            candidates.append(f"{letter}:\\SteamLibrary\\steamapps\\common\\Aseprite\\Aseprite.exe")
+            candidates.append(f"{letter}:\\Steam\\steamapps\\common\\Aseprite\\Aseprite.exe")
+            candidates.append(f"{letter}:\\Games\\Steam\\steamapps\\common\\Aseprite\\Aseprite.exe")
+            candidates.append(f"{letter}:\\Aseprite\\Aseprite.exe")
+
+    for path_str in candidates:
+        try:
+            p = Path(path_str)
+            if p.is_file():
+                return p
+        except Exception:
+            continue
+
+    # Check Windows Registry (AsepriteFile association & Steam Uninstall entry)
+    if winreg is not None:
+        reg_cmd_keys = [
+            (winreg.HKEY_CURRENT_USER, r"Software\Classes\AsepriteFile\shell\open\command"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Classes\AsepriteFile\shell\open\command"),
+        ]
+        for hive, subkey in reg_cmd_keys:
+            try:
+                with winreg.OpenKey(hive, subkey) as k:
+                    val, _ = winreg.QueryValueEx(k, "")
+                    if val:
+                        m = re.search(r'"([^"]+Aseprite\.exe)"', str(val), re.IGNORECASE)
+                        exe_str = m.group(1) if m else str(val).split()[0].strip('"')
+                        p = Path(exe_str)
+                        if p.is_file():
+                            return p
+            except Exception:
+                pass
+
+        steam_keys = [
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App 431730"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Steam App 431730"),
+        ]
+        for hive, subkey in steam_keys:
+            try:
+                with winreg.OpenKey(hive, subkey) as k:
+                    loc, _ = winreg.QueryValueEx(k, "InstallLocation")
+                    if loc:
+                        p = Path(str(loc)) / "Aseprite.exe"
+                        if p.is_file():
+                            return p
+            except Exception:
+                pass
+
+    return None
+
+
 def extract_drop_files(hDrop) -> List[str]:
     """Extracts file paths from a Windows WM_DROPFILES handle."""
     count = shell32.DragQueryFileW(hDrop, 0xFFFFFFFF, None, 0)
@@ -122,7 +218,7 @@ def extract_drop_files(hDrop) -> List[str]:
 def register_drop_target(widget, on_drop_callback: Callable[[List[str]], None]):
     """
     Hooks a Tkinter window or top-level widget to accept dropped files (WM_DROPFILES)
-    from Windows File Explorer using windnd (64-bit safe Windows hook).
+    from Windows File Explorer using windnd (with a 64-bit pointer-safe ctypes fallback).
     """
     def _safe_callback(files):
         clean_files = []
@@ -145,50 +241,51 @@ def register_drop_target(widget, on_drop_callback: Callable[[List[str]], None]):
         except Exception as err:
             print(f"windnd hook failed for {widget}: {err}", file=sys.stderr)
 
-    # 64-bit safe ctypes fallback if windnd is not available
+    # 64-bit pointer-safe ctypes fallback if windnd is unavailable
     try:
-        import platform
         widget.update_idletasks()
         hwnd = widget.winfo_id()
-        is_64 = platform.architecture()[0] == "64bit"
+        is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
+
+        WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 
         if is_64:
-            GetWindowLong = ctypes.windll.user32.GetWindowLongPtrW
-            SetWindowLong = ctypes.windll.user32.SetWindowLongPtrW
-            argtype = ctypes.c_uint64
+            GetWindowLongPtr = user32.GetWindowLongPtrW
+            SetWindowLongPtr = user32.SetWindowLongPtrW
         else:
-            GetWindowLong = ctypes.windll.user32.GetWindowLongW
-            SetWindowLong = ctypes.windll.user32.SetWindowLongW
-            argtype = ctypes.wintypes.DWORD
+            GetWindowLongPtr = user32.GetWindowLongW
+            SetWindowLongPtr = user32.SetWindowLongW
 
-        prototype = ctypes.WINFUNCTYPE(argtype, argtype, argtype, argtype, argtype)
+        GetWindowLongPtr.argtypes = [wintypes.HWND, ctypes.c_int]
+        GetWindowLongPtr.restype = ctypes.c_void_p
+        SetWindowLongPtr.argtypes = [wintypes.HWND, ctypes.c_int, WNDPROC]
+        SetWindowLongPtr.restype = ctypes.c_void_p
+
+        CallWindowProc = user32.CallWindowProcW
+        CallWindowProc.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        CallWindowProc.restype = LRESULT
+
         WM_DROPFILES = 0x0233
         GWL_WNDPROC = -4
+        old_proc = GetWindowLongPtr(hwnd, GWL_WNDPROC)
+        if not old_proc:
+            return
 
         def py_drop_proc(h, msg, wp, lp):
             if msg == WM_DROPFILES:
                 try:
-                    count = shell32.DragQueryFileW(wp, 0xFFFFFFFF, None, 0)
-                    files = []
-                    for i in range(count):
-                        length = shell32.DragQueryFileW(wp, i, None, 0)
-                        buf = ctypes.create_unicode_buffer(length + 1)
-                        shell32.DragQueryFileW(wp, i, buf, length + 1)
-                        files.append(buf.value)
-                    shell32.DragFinish(wp)
+                    files = extract_drop_files(wp)
                     if files:
-                        widget.after(10, lambda: on_drop_callback(files))
+                        widget.after(10, lambda f=files: on_drop_callback(f))
                 except Exception as ex:
                     print(f"Error handling dropped files: {ex}", file=sys.stderr)
                 return 0
-            return ctypes.windll.user32.CallWindowProcW(old_proc, h, msg, wp, lp)
+            return CallWindowProc(old_proc, h, msg, wp, lp)
 
-        cb_proc = prototype(py_drop_proc)
-        # Keep reference to prevent GC
-        widget._dnd_cb_proc = cb_proc
+        cb_proc = WNDPROC(py_drop_proc)
+        widget._dnd_cb_proc = cb_proc  # Retain reference to prevent GC
         shell32.DragAcceptFiles(hwnd, True)
-        old_proc = GetWindowLong(hwnd, GWL_WNDPROC)
-        SetWindowLong(hwnd, GWL_WNDPROC, cb_proc)
+        SetWindowLongPtr(hwnd, GWL_WNDPROC, cb_proc)
     except Exception as err:
         print(f"Failed to register drop target for widget {widget}: {err}", file=sys.stderr)
 
@@ -197,7 +294,7 @@ if WIN32_AVAILABLE:
     class DropSource:
         _com_interfaces_ = [pythoncom.IID_IDropSource]
         _public_methods_ = ['QueryContinueDrag', 'GiveFeedback']
-        
+
         def QueryContinueDrag(self, fEscapePressed, grfKeyState):
             if fEscapePressed:
                 return win32con.DRAGDROP_S_CANCEL
@@ -227,7 +324,7 @@ if WIN32_AVAILABLE:
         def GetData(self, formatetc):
             cf, target, aspect, index, tymed = formatetc
             if cf == win32con.CF_HDROP and (tymed & pythoncom.TYMED_HGLOBAL):
-                offset = 20 # sizeof(DROPFILES)
+                offset = 20  # sizeof(DROPFILES)
                 files_str = '\0'.join(self.file_paths) + '\0\0'
                 encoded = files_str.encode('utf-16le')
                 dropfiles_hdr = struct.pack('IIIIi', offset, 0, 0, 0, 1)
@@ -239,7 +336,6 @@ if WIN32_AVAILABLE:
 def start_file_drag(file_paths: List[str]):
     """
     Initiates a Windows OLE DoDragDrop operation with CF_HDROP.
-    Blocks during the drag-and-drop interaction, then releases.
     """
     if not WIN32_AVAILABLE or not file_paths:
         return
@@ -263,9 +359,14 @@ def start_file_drag(file_paths: List[str]):
     t.start()
 
 
-# Cache directory for extracted single-page PDFs for drag/drop to Photoshop
+# Cache directory for extracted single-page PDFs / PNGs for external app import & drag-drop
 DRAG_TEMP_DIR = Path(tempfile.gettempdir()) / "ArtbookConverter_DragDrops"
 DRAG_TEMP_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _clean_title_slug(book_title: str) -> str:
+    clean_title = "".join(c for c in book_title if c.isalnum() or c in (" ", "_", "-")).strip()
+    return clean_title if clean_title else "Book"
 
 
 def export_page_as_single_pdf(
@@ -276,16 +377,8 @@ def export_page_as_single_pdf(
     """
     Extracts or converts a single page into a standalone .pdf file
     specifically formatted for Photoshop and Clip Studio Paint drag-and-drop.
-
-    source_item can be:
-    - (pdf_path, page_idx) tuple
-    - str or Path pointing to an image or PDF
-    - PIL.Image object
     """
-    # Clean book title for filename
-    clean_title = "".join(c for c in book_title if c.isalnum() or c in (" ", "_", "-")).strip()
-    if not clean_title:
-        clean_title = "Book"
+    clean_title = _clean_title_slug(book_title)
     out_pdf_path = DRAG_TEMP_DIR / f"{clean_title}_page_{page_number}.pdf"
 
     # 1. Existing PDF page tuple
@@ -294,10 +387,12 @@ def export_page_as_single_pdf(
         if pdfium:
             src_doc = pdfium.PdfDocument(str(src_pdf))
             new_doc = pdfium.PdfDocument.new()
-            new_doc.import_pages(src_doc, [int(page_idx)])
-            new_doc.save(str(out_pdf_path))
-            new_doc.close()
-            src_doc.close()
+            try:
+                new_doc.import_pages(src_doc, [int(page_idx)])
+                new_doc.save(str(out_pdf_path))
+            finally:
+                new_doc.close()
+                src_doc.close()
             return out_pdf_path
 
     # 2. Existing PDF path
@@ -305,12 +400,13 @@ def export_page_as_single_pdf(
         if pdfium:
             src_doc = pdfium.PdfDocument(str(source_item))
             new_doc = pdfium.PdfDocument.new()
-            # If whole pdf has 1 page or export first page
-            idx = max(0, min(page_number - 1, len(src_doc) - 1))
-            new_doc.import_pages(src_doc, [idx])
-            new_doc.save(str(out_pdf_path))
-            new_doc.close()
-            src_doc.close()
+            try:
+                idx = max(0, min(page_number - 1, len(src_doc) - 1))
+                new_doc.import_pages(src_doc, [idx])
+                new_doc.save(str(out_pdf_path))
+            finally:
+                new_doc.close()
+                src_doc.close()
             return out_pdf_path
 
     # 3. Existing Image file path
@@ -324,25 +420,95 @@ def export_page_as_single_pdf(
                 return out_pdf_path
             except Exception:
                 pass
-        # Fallback with PIL
         with Image.open(img_p) as im:
             rgb_im = im.convert("RGB")
             rgb_im.save(out_pdf_path, "PDF", resolution=300.0)
+            rgb_im.close()
             return out_pdf_path
 
     # 4. In-memory PIL Image
     if isinstance(source_item, Image.Image):
         rgb_im = source_item.convert("RGB")
-        if img2pdf:
-            buf = io.BytesIO()
-            rgb_im.save(buf, format="JPEG", quality=98)
-            pdf_bytes = img2pdf.convert(buf.getvalue())
-            out_pdf_path.write_bytes(pdf_bytes)
+        try:
+            if img2pdf:
+                buf = io.BytesIO()
+                rgb_im.save(buf, format="JPEG", quality=98, subsampling=0)
+                pdf_bytes = img2pdf.convert(buf.getvalue())
+                out_pdf_path.write_bytes(pdf_bytes)
+                return out_pdf_path
+            rgb_im.save(out_pdf_path, "PDF", resolution=300.0)
             return out_pdf_path
-        rgb_im.save(out_pdf_path, "PDF", resolution=300.0)
-        return out_pdf_path
+        finally:
+            rgb_im.close()
 
     raise ValueError(f"Unsupported source item for single-page PDF export: {source_item}")
+
+
+def export_page_as_png(
+    source_item: Union[str, Path, Image.Image, tuple],
+    page_number: int = 1,
+    book_title: str = "Page",
+    dpi: int = 300,
+) -> Path:
+    """
+    Exports a page or image to a lossless .png file inside DRAG_TEMP_DIR
+    specifically suited for importing into Aseprite (which requires raster/sprite
+    formats rather than PDF, and preserves raw library scans from accidental edits).
+    """
+    clean_title = _clean_title_slug(book_title)
+    out_png_path = DRAG_TEMP_DIR / f"{clean_title}_page_{page_number:03d}.png"
+    scale = max(1.0, float(dpi) / 72.0)
+
+    # 1. Existing PDF page tuple (pdf_path, page_idx)
+    if isinstance(source_item, (list, tuple)) and len(source_item) == 2:
+        src_pdf, page_idx = source_item
+        if not pdfium:
+            raise RuntimeError("pypdfium2 is required to render PDF pages for Aseprite.")
+        src_doc = pdfium.PdfDocument(str(src_pdf))
+        try:
+            page = src_doc[int(page_idx)]
+            pil_im = page.render(scale=scale).to_pil()
+            try:
+                pil_im.save(out_png_path, "PNG")
+            finally:
+                pil_im.close()
+        finally:
+            src_doc.close()
+        return out_png_path
+
+    # 2. Existing PDF path
+    if isinstance(source_item, (str, Path)) and str(source_item).lower().endswith(".pdf"):
+        if not pdfium:
+            raise RuntimeError("pypdfium2 is required to render PDF pages for Aseprite.")
+        src_doc = pdfium.PdfDocument(str(source_item))
+        try:
+            idx = max(0, min(page_number - 1, len(src_doc) - 1))
+            pil_im = src_doc[idx].render(scale=scale).to_pil()
+            try:
+                pil_im.save(out_png_path, "PNG")
+            finally:
+                pil_im.close()
+        finally:
+            src_doc.close()
+        return out_png_path
+
+    # 3. Existing image file path (copy/convert to temp PNG so original raw asset is preserved)
+    if isinstance(source_item, (str, Path)) and Path(source_item).is_file():
+        img_p = Path(source_item)
+        if img_p.suffix.lower() == ".png":
+            shutil.copy2(img_p, out_png_path)
+            return out_png_path
+        with Image.open(img_p) as im:
+            im.load()
+            im.save(out_png_path, "PNG")
+            return out_png_path
+
+    # 4. In-memory PIL Image (e.g. rotated or AI-upscaled page)
+    if isinstance(source_item, Image.Image):
+        source_item.save(out_png_path, "PNG")
+        return out_png_path
+
+    raise ValueError(f"Unsupported source item for PNG export: {source_item}")
 
 
 def open_pdf_in_photoshop(pdf_path: Union[str, Path]) -> bool:
@@ -355,7 +521,6 @@ def open_pdf_in_photoshop(pdf_path: Union[str, Path]) -> bool:
         except Exception as e:
             print(f"Failed to launch Photoshop directly: {e}", file=sys.stderr)
 
-    # Fallback to system default or explorer
     try:
         os.startfile(str(Path(pdf_path).resolve()))
         return True
@@ -380,3 +545,34 @@ def open_pdf_in_clip_studio(pdf_path: Union[str, Path]) -> bool:
     except Exception as e:
         print(f"Failed to open in CSP: {e}", file=sys.stderr)
         return False
+
+
+def open_images_in_aseprite(
+    image_paths: Union[str, Path, List[Union[str, Path]]]
+) -> Tuple[bool, str]:
+    """
+    Opens one or more image files (.png, .jpg, .webp, .gif, .aseprite, etc.) directly in Aseprite.
+    Returns (launched_ok, status_message).
+    """
+    if isinstance(image_paths, (str, Path)):
+        paths = [Path(image_paths).resolve()]
+    else:
+        paths = [Path(p).resolve() for p in image_paths if p]
+
+    paths = [p for p in paths if p.is_file()]
+    if not paths:
+        return False, "No valid image files were provided to open in Aseprite."
+
+    ase_exe = find_aseprite_path()
+    if ase_exe:
+        try:
+            subprocess.Popen([str(ase_exe), *[str(p) for p in paths]])
+            return True, f"Imported {len(paths)} image(s) into Aseprite ({ase_exe.name})."
+        except Exception as e:
+            return False, f"Failed to launch Aseprite ({ase_exe}): {e}"
+
+    return (
+        False,
+        "Aseprite executable was not found automatically.\n\n"
+        f"Exported lossless PNG(s) are ready at:\n{paths[0].parent}"
+    )

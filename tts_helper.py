@@ -8,13 +8,11 @@ Supported Backends:
 2. Windows SAPI5 / pyttsx3 (Native COM when available)
 """
 
-import sys
 import os
 import re
 import threading
 import subprocess
 import tempfile
-from pathlib import Path
 from typing import Optional, Callable
 
 try:
@@ -141,10 +139,12 @@ try {{
                     "-ExecutionPolicy", "Bypass",
                     "-File", tmp_script
                 ]
+                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 self._current_process = subprocess.Popen(
                     cmd,
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creationflags,
                 )
 
             # Wait for speech to finish or cancellation

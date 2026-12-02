@@ -2,7 +2,7 @@
 
 A high-performance Windows desktop application, dedicated comic/artbook reader, visual page editor, and CLI tool designed to convert folders of images and comic archives (`.cbr`, `.cbz`, `.rar`, `.7z`, `.zip`) into pristine, high-quality PDFs—plus **translate existing PDF files directly**.
 
-Includes a **built-in Sumatra-style Comic & Artbook Reader**, **Visual Page Rearranger & Cover Editor**, **Photoshop / Clip Studio Drag-and-Drop**, **Duplicate Manager**, **Directory Filtering & File Separation**, and an **optional Japanese OCR & Scanlation Engine**.
+Includes a **built-in Sumatra-style Comic & Artbook Reader**, **Visual Page Rearranger & Cover Editor**, **Aseprite / Photoshop / Clip Studio Integration**, **Smooth Edge-Preserving Page Upscaler**, **Duplicate Manager**, **Directory Filtering & File Separation**, and an **optional Japanese OCR & Scanlation Engine**.
 
 ---
 
@@ -26,10 +26,10 @@ Includes a **built-in Sumatra-style Comic & Artbook Reader**, **Visual Page Rear
   - **Spread Alignment & Auto Landscape Splashes**: 1-click toolbar toggle (`★ Cover Alone`, `📖 1-2 Paired`, `📘 Cover + Back` / hotkeys `C` & `O`) to align facing pages, plus automatic standalone display for wide 2-page panorama scans.
   - Smooth zoom presets, scrub slider, collapsible thumbnail drawer, Text-to-Speech (`tts_helper.py`) narration with auto-flip, AI page upscaling (`upscale_helper.py`), and Windows Explorer context-menu registration (`register_windows_reader.bat`).
 
-- **✏️ Visual Page Rearranger & Cover Editor (`book_editor.py`) & Photoshop Drag-and-Drop (`dnd_helper.py`)**:
-  - Drag & drop page thumbnails to reorder, rotate, delete, or click `⭐ Set as Cover (Move to First)`.
+- **✏️ Visual Page Rearranger & Cover Editor (`book_editor.py`) & Aseprite / Photoshop Integration (`dnd_helper.py`)**:
+  - Drag & drop page thumbnails to reorder, rotate, smooth-upscale 2x, delete, or click `⭐ Set as Cover`.
   - Drop external photos from Windows Explorer directly onto the grid to insert pages into existing PDFs.
-  - Drag pages directly out to **Adobe Photoshop** or **Clip Studio Paint** as standalone single-page PDFs.
+  - One-click import of single or multi-selected pages/images as lossless PNGs into **Aseprite** (`👾 Aseprite`) or standalone PDFs into **Adobe Photoshop** and **Clip Studio Paint**.
 
 - **✨ 300 DPI High-Resolution PDF Re-Rendering & Smart Pre-Detection**:
   - Re-render lower-resolution PDFs into crisp 300 DPI documents (`<Title> [300 DPI].pdf`) via `pypdfium2` + `img2pdf`.

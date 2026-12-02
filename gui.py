@@ -176,17 +176,16 @@ def log_exception(exc_type, exc_value, exc_traceback):
         pass
 
 
-# Register global exception hooks
-sys.excepthook = log_exception
-if hasattr(threading, "excepthook"):
-    threading.excepthook = lambda args: log_exception(args.exc_type, args.exc_value, args.exc_traceback)
+def install_exception_hooks():
+    """Registers global exception hooks when running the desktop GUI."""
+    sys.excepthook = log_exception
+    if hasattr(threading, "excepthook"):
+        threading.excepthook = lambda args: log_exception(args.exc_type, args.exc_value, args.exc_traceback)
 
 # Import core modules
 import folder_to_pdf
 import translator
 import dnd_helper
-import reader
-import book_editor
 
 
 class PDFConverterApp:
@@ -558,6 +557,7 @@ class PDFConverterApp:
         ttk.Button(folder_btn_bar, text="Deselect All", command=lambda: self.folder_tree.selection_remove(self.folder_tree.get_children())).pack(side=tk.LEFT, padx=2)
         ttk.Button(folder_btn_bar, text="📖 Read Book", command=self.open_selected_folder_in_reader).pack(side=tk.LEFT, padx=3)
         ttk.Button(folder_btn_bar, text="✏️ Rearrange / Edit", command=self.open_selected_folder_in_editor).pack(side=tk.LEFT, padx=3)
+        ttk.Button(folder_btn_bar, text="👾 Aseprite", command=self.open_selected_folder_in_aseprite).pack(side=tk.LEFT, padx=3)
         ttk.Button(folder_btn_bar, text="🗑 Delete Selected...", command=self.delete_selected_folders).pack(side=tk.LEFT, padx=3)
 
         self.folder_tree.bind("<Double-Button-1>", lambda e: self.open_selected_folder_in_reader())
@@ -609,11 +609,12 @@ class PDFConverterApp:
 
         ttk.Button(pdf_btn_bar, text="Select All", command=lambda: self.pdf_tree.selection_set(self.pdf_tree.get_children())).pack(side=tk.LEFT, padx=2)
         ttk.Button(pdf_btn_bar, text="Deselect All", command=lambda: self.pdf_tree.selection_remove(self.pdf_tree.get_children())).pack(side=tk.LEFT, padx=2)
-        ttk.Button(pdf_btn_bar, text="📖 Read Book", command=self.open_selected_pdf_in_reader).pack(side=tk.LEFT, padx=3)
-        ttk.Button(pdf_btn_bar, text="✏️ Rearrange Pages", command=self.open_selected_pdf_in_editor).pack(side=tk.LEFT, padx=3)
-        ttk.Button(pdf_btn_bar, text="🎨 Photoshop (PDF)", command=self.open_selected_pdf_in_photoshop).pack(side=tk.LEFT, padx=3)
-        ttk.Button(pdf_btn_bar, text="➕ Add PDF(s)...", style="Action.TButton", command=self.add_custom_pdfs).pack(side=tk.LEFT, padx=3)
-        ttk.Button(pdf_btn_bar, text="🗑 Delete Selected...", command=self.delete_selected_pdfs).pack(side=tk.LEFT, padx=3)
+        ttk.Button(pdf_btn_bar, text="📖 Read Book", command=self.open_selected_pdf_in_reader).pack(side=tk.LEFT, padx=2)
+        ttk.Button(pdf_btn_bar, text="✏️ Rearrange Pages", command=self.open_selected_pdf_in_editor).pack(side=tk.LEFT, padx=2)
+        ttk.Button(pdf_btn_bar, text="👾 Aseprite", command=self.open_selected_pdf_in_aseprite).pack(side=tk.LEFT, padx=2)
+        ttk.Button(pdf_btn_bar, text="🎨 Photoshop (PDF)", command=self.open_selected_pdf_in_photoshop).pack(side=tk.LEFT, padx=2)
+        ttk.Button(pdf_btn_bar, text="➕ Add PDF(s)...", style="Action.TButton", command=self.add_custom_pdfs).pack(side=tk.LEFT, padx=2)
+        ttk.Button(pdf_btn_bar, text="🗑 Delete Selected...", command=self.delete_selected_pdfs).pack(side=tk.LEFT, padx=2)
 
         self.pdf_tree.bind("<Double-Button-1>", lambda e: self.open_selected_pdf_in_reader())
         self.pdf_tree.bind("<Button-3>", self._show_pdf_context_menu)
@@ -683,9 +684,14 @@ class PDFConverterApp:
         out_box = ttk.Frame(pdf_tab)
         out_box.pack(fill=tk.X, pady=(4, 0))
         self.custom_output_entry = ttk.Entry(out_box)
-        saved_custom_out = self.settings.get("custom_output_dir", "")
+        saved_custom_out = self.settings.get("custom_output_dir", "").strip()
         if saved_custom_out:
-            self.custom_output_entry.insert(0, saved_custom_out)
+            anchor = Path(saved_custom_out).anchor
+            if not anchor or Path(anchor).exists():
+                self.custom_output_entry.insert(0, saved_custom_out)
+            else:
+                # Stale drive letter from another machine/mount: fall back safely to alongside-source
+                self.output_same_var.set(True)
         self.custom_output_btn = ttk.Button(out_box, text="...", width=3, command=self.browse_output_directory)
         self.custom_output_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         self.custom_output_btn.pack(side=tk.LEFT)
@@ -845,6 +851,14 @@ class PDFConverterApp:
 
         dupe_action_btn = ttk.Button(action_bar, text="🧹 Manage Duplicates", style="Action.TButton", command=self.open_duplicate_manager)
         dupe_action_btn.pack(side=tk.LEFT, padx=4)
+
+        aseprite_pick_btn = ttk.Button(
+            action_bar,
+            text="👾 Import Image(s) to Aseprite...",
+            style="Action.TButton",
+            command=self.import_any_images_to_aseprite
+        )
+        aseprite_pick_btn.pack(side=tk.LEFT, padx=4)
 
         # ==========================================
         # 5. BOTTOM LOG WINDOW
@@ -1296,10 +1310,35 @@ class PDFConverterApp:
         else:
             self._start_pdf_translation()
 
+    def _resolve_validated_custom_out(self) -> tuple[bool, Path | None]:
+        """Validates custom output directory before starting a batch job."""
+        if self.output_same_var.get():
+            return True, None
+        raw = self.custom_output_entry.get().strip()
+        if not raw:
+            messagebox.showwarning(
+                "Custom Output Directory Empty",
+                "Please choose a custom output directory, or switch back to 'Save alongside source book'."
+            )
+            return False, None
+        cand = Path(raw)
+        if cand.anchor and not Path(cand.anchor).exists():
+            messagebox.showerror(
+                "Output Drive Unavailable",
+                f"The configured custom output drive does not exist:\n{cand}\n\n"
+                "Please choose an existing folder or select 'Save alongside source book'."
+            )
+            return False, None
+        return True, cand
+
     def _start_folder_conversion(self):
         selected_ids = self.folder_tree.selection()
         if not selected_ids:
             messagebox.showwarning("No Items Selected", "Please select one or more book folders or comic archives (CBR/CBZ) from the list to convert.")
+            return
+
+        ok_out, custom_out = self._resolve_validated_custom_out()
+        if not ok_out:
             return
 
         items_to_convert = [Path(iid) for iid in selected_ids]
@@ -1307,7 +1346,6 @@ class PDFConverterApp:
         # Read settings
         quality = self.quality_var.get()
         overwrite = self.overwrite_var.get()
-        custom_out = None if self.output_same_var.get() else Path(self.custom_output_entry.get().strip())
         enable_trans = self.enable_trans_var.get()
         trans_mode = self.trans_mode_var.get()
         src_code = self.src_lang_cb.get().split("(")[-1].replace(")", "").strip()
@@ -1395,7 +1433,7 @@ class PDFConverterApp:
             self.cancel_btn.configure(state=tk.NORMAL, text="⏹ Stop / Cancel")
 
             self.update_current_progress(0, 1, f"Combining into {combined_filename}...")
-            self.update_overall_progress(0, 1, f"0 / 1 combined PDF")
+            self.update_overall_progress(0, 1, "0 / 1 combined PDF")
 
             thread = threading.Thread(
                 target=self._combine_worker_process,
@@ -1571,7 +1609,6 @@ class PDFConverterApp:
 
     def _combine_worker_process(self, items, target_pdf, overwrite, quality, delete_source):
         self.log(f"📚 Starting combination of {len(items)} folders into single PDF: '{target_pdf.name}'...")
-        cancelled = False
         try:
             def on_page_progress(cur, tot, msg):
                 self.update_current_progress(cur, tot, msg)
@@ -1587,15 +1624,14 @@ class PDFConverterApp:
                 delete_source=delete_source
             )
             if self.cancel_event.is_set():
-                cancelled = True
-                self.log(f"Combination cancelled by user.")
+                self.log("Combination cancelled by user.")
             elif pdf_path and pdf_path.exists():
                 self.log(f"✓ Successfully combined {len(items)} folders into: {pdf_path.name}")
                 self.update_overall_progress(1, 1, f"Combined PDF Created: {pdf_path.name}")
                 for it in items:
                     self.root.after(0, lambda itm=it: self._set_folder_status(str(itm), "Combined ✓"))
             else:
-                self.log(f"Failed to create combined PDF.")
+                self.log("Failed to create combined PDF.")
         except Exception as e:
             self.log(f"Error creating combined PDF: {e}")
         finally:
@@ -1610,13 +1646,16 @@ class PDFConverterApp:
             messagebox.showwarning("No PDFs Selected", "Please select one or more PDF files from the list to translate.")
             return
 
+        ok_out, custom_out = self._resolve_validated_custom_out()
+        if not ok_out:
+            return
+
         pdfs_to_translate = [Path(iid) for iid in selected_ids]
 
         # Read settings
         quality = self.quality_var.get()
         dpi = self.dpi_var.get()
         overwrite = self.overwrite_var.get()
-        custom_out = None if self.output_same_var.get() else Path(self.custom_output_entry.get().strip())
         trans_mode = self.trans_mode_var.get()
         src_code = self.src_lang_cb.get().split("(")[-1].replace(")", "").strip()
         dest_code = self.dest_lang_cb.get().split("(")[-1].replace(")", "").strip()
@@ -1750,10 +1789,13 @@ class PDFConverterApp:
             messagebox.showwarning("No PDFs Selected", "Please select one or more PDF files from the list to re-render to 300 DPI.")
             return
 
+        ok_out, custom_out = self._resolve_validated_custom_out()
+        if not ok_out:
+            return
+
         pdfs_to_process = [Path(iid) for iid in selected_ids]
         quality = self.quality_var.get()
         overwrite = self.overwrite_var.get()
-        custom_out = None if self.output_same_var.get() else Path(self.custom_output_entry.get().strip())
         target_dpi = 300
 
         # Check for already-300 DPI or existing high-res PDFs
@@ -2100,6 +2142,136 @@ class PDFConverterApp:
             except Exception as err:
                 messagebox.showerror("Photoshop Error", str(err))
 
+    @staticmethod
+    def _parse_page_spec(spec: str, max_pages: int) -> list[int]:
+        """Parses 1-based page specification like '1', '1-4', or '1, 3, 5-7' into 0-based indices."""
+        indices: list[int] = []
+        seen: set[int] = set()
+        for part in str(spec).split(","):
+            token = part.strip()
+            if not token:
+                continue
+            if "-" in token:
+                bounds = token.split("-", 1)
+                if bounds[0].strip().isdigit() and bounds[1].strip().isdigit():
+                    start_p = max(1, int(bounds[0].strip()))
+                    end_p = min(max_pages, int(bounds[1].strip()))
+                    for p_num in range(start_p, end_p + 1):
+                        idx = p_num - 1
+                        if 0 <= idx < max_pages and idx not in seen:
+                            seen.add(idx)
+                            indices.append(idx)
+            elif token.isdigit():
+                idx = int(token) - 1
+                if 0 <= idx < max_pages and idx not in seen:
+                    seen.add(idx)
+                    indices.append(idx)
+        return indices
+
+    def _send_files_to_aseprite(self, source_files: list[Path]):
+        """Exports selected image/PDF files safely to lossless PNGs (or .aseprite) and opens Aseprite."""
+        out_paths: list[Path] = []
+        for idx, fp in enumerate(source_files, 1):
+            ext = fp.suffix.lower()
+            if ext in (".ase", ".aseprite", ".gif"):
+                out_paths.append(fp)
+            elif ext == ".pdf":
+                total_p = max(1, translator.get_pdf_page_count(fp))
+                spec = "1"
+                if total_p > 1:
+                    asked = simpledialog.askstring(
+                        "Import PDF Pages to Aseprite",
+                        f"'{fp.name}' has {total_p} pages.\n\n"
+                        "Enter page number or range to import as lossless PNG (e.g. 1, 1-4, or 1,3,5):",
+                        initialvalue="1",
+                        parent=self.root,
+                    )
+                    if not asked:
+                        continue
+                    spec = asked
+                page_indices = self._parse_page_spec(spec, total_p)
+                for p_i in page_indices:
+                    png_p = dnd_helper.export_page_as_png(
+                        (fp, p_i), page_number=p_i + 1, book_title=fp.stem, dpi=300
+                    )
+                    out_paths.append(png_p)
+            elif ext in folder_to_pdf.IMAGE_EXTENSIONS:
+                png_p = dnd_helper.export_page_as_png(fp, page_number=idx, book_title=fp.stem)
+                out_paths.append(png_p)
+
+        if not out_paths:
+            return
+
+        ok, msg = dnd_helper.open_images_in_aseprite(out_paths)
+        self.log(f"👾 {msg}")
+        if not ok:
+            messagebox.showinfo("Aseprite Export", msg, parent=self.root)
+
+    def import_any_images_to_aseprite(self):
+        """Lets user pick any image(s), sprites, or PDFs on disk to import directly into Aseprite."""
+        files = filedialog.askopenfilenames(
+            parent=self.root,
+            initialdir=self.current_dir,
+            title="Select Image(s) or PDF to Import into Aseprite",
+            filetypes=[
+                ("Images, Sprites & PDFs", "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.ase;*.aseprite;*.pdf"),
+                ("Image Files", "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.tif;*.tiff"),
+                ("Aseprite Files", "*.ase;*.aseprite"),
+                ("PDF Documents", "*.pdf"),
+                ("All Files", "*.*"),
+            ],
+        )
+        if files:
+            try:
+                self._send_files_to_aseprite([Path(f) for f in files])
+            except Exception as err:
+                messagebox.showerror("Aseprite Import Error", str(err), parent=self.root)
+
+    def open_selected_folder_in_aseprite(self):
+        """Imports image(s) from the selected scan folder into Aseprite."""
+        sel = self.folder_tree.selection()
+        if not sel:
+            self.import_any_images_to_aseprite()
+            return
+        p = Path(sel[0])
+        if not p.exists():
+            return
+
+        if p.is_dir():
+            files = filedialog.askopenfilenames(
+                parent=self.root,
+                initialdir=p,
+                title=f"Select Scan Image(s) from '{p.name}' for Aseprite",
+                filetypes=[
+                    ("Image Files", "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.tif;*.tiff"),
+                    ("All Files", "*.*"),
+                ],
+            )
+            if files:
+                try:
+                    self._send_files_to_aseprite([Path(f) for f in files])
+                except Exception as err:
+                    messagebox.showerror("Aseprite Import Error", str(err), parent=self.root)
+        elif p.is_file():
+            # Comic archive: open in Reader where individual pages can be sent to Aseprite with 1 click
+            from reader import ComicReaderWindow
+            reader_win = ComicReaderWindow(self.root, p, dark_mode=self.dark_mode)
+            reader_win.focus_set()
+            self.log(f"📖 Opened archive '{p.name}' in Reader — click '👾 Aseprite' on any page to import.")
+
+    def open_selected_pdf_in_aseprite(self):
+        """Renders chosen page(s) of the selected PDF as lossless PNG(s) and opens in Aseprite."""
+        sel = self.pdf_tree.selection()
+        if not sel:
+            messagebox.showinfo("Aseprite Import", "Please select a PDF file first.", parent=self.root)
+            return
+        p = Path(sel[0])
+        if p.exists():
+            try:
+                self._send_files_to_aseprite([p])
+            except Exception as err:
+                messagebox.showerror("Aseprite Import Error", str(err), parent=self.root)
+
     def separate_loose_files(self, folder_path: Path):
         """Moves loose images in folder_path into a dedicated subfolder so they don't mix with subdirectories."""
         loose_images = folder_to_pdf.get_image_files_in_folder(folder_path)
@@ -2192,6 +2364,7 @@ class PDFConverterApp:
             menu.add_separator()
             menu.add_command(label="📖 Open in Reader", command=self.open_selected_folder_in_reader)
             menu.add_command(label="✏️ Rearrange Pages & Cover", command=self.open_selected_folder_in_editor)
+            menu.add_command(label="👾 Import Image(s) to Aseprite...", command=self.open_selected_folder_in_aseprite)
             menu.add_separator()
 
             folder_p = Path(iid)
@@ -2225,6 +2398,7 @@ class PDFConverterApp:
             menu = tk.Menu(self.root, tearoff=0)
             menu.add_command(label="📖 Open in Reader", command=self.open_selected_pdf_in_reader)
             menu.add_command(label="✏️ Rearrange Pages & Cover", command=self.open_selected_pdf_in_editor)
+            menu.add_command(label="👾 Import Page(s) to Aseprite (PNG)...", command=self.open_selected_pdf_in_aseprite)
             menu.add_command(label="🎨 Open Page 1 in Photoshop (PDF)", command=self.open_selected_pdf_in_photoshop)
             menu.add_separator()
             menu.add_command(label="📁 Move Selected to Subfolder...", command=self.move_selected_to_subfolder)
@@ -2567,7 +2741,8 @@ class DuplicateManagerWindow:
                 )
                 self.top.after(0, lambda: self._on_scan_finished(dupes))
             except Exception as e:
-                self.top.after(0, lambda: self._on_scan_error(e))
+                err_msg = str(e)
+                self.top.after(0, lambda m=err_msg: self._on_scan_error(m))
 
         threading.Thread(target=scan_worker, daemon=True).start()
 
@@ -2741,8 +2916,9 @@ class DuplicateManagerWindow:
 
 
 def main():
+    install_exception_hooks()
     root = tk.Tk()
-    app = PDFConverterApp(root)
+    PDFConverterApp(root)
     root.mainloop()
 
 

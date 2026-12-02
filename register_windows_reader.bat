@@ -38,7 +38,7 @@ echo [✓] SUCCESS! "Open in Artbook & Comic Reader" has been registered!
 echo.
 echo HOW TO SET AS YOUR DEFAULT PDF VIEWER IN WINDOWS:
 echo 1. Right-click any .pdf file in Windows Explorer.
-echo 2. Select "Open with" -> "Choose another app"
+echo 2. Select "Open with" -^> "Choose another app"
 echo 3. Select "Artbook & Comic Reader" (or browse to reader.bat)
 echo 4. Check the box "Always use this app to open .pdf files"
 echo 5. Click OK!
