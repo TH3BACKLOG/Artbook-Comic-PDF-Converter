@@ -24,7 +24,7 @@ Includes a **built-in Sumatra-style Comic & Artbook Reader**, **Visual Page Rear
   - High-speed reader powered by `pypdfium2` & Pillow—reads `.pdf`, image folders, and `.zip`/`.cbz`/`.7z`/`.cb7` archives directly in memory without permanent disk extraction.
   - **Single & Double-Page Spreads**: Supports Western Left-to-Right and Manga Right-to-Left reading modes.
   - **Spread Alignment & Auto Landscape Splashes**: 1-click toolbar toggle (`★ Cover Alone`, `📖 1-2 Paired`, `📘 Cover + Back` / hotkeys `C` & `O`) to align facing pages, plus automatic standalone display for wide 2-page panorama scans.
-  - Smooth zoom presets, scrub slider, collapsible thumbnail drawer, Text-to-Speech (`tts_helper.py`) narration with auto-flip, AI page upscaling (`upscale_helper.py`), and Windows Explorer context-menu registration (`register_windows_reader.bat`).
+  - **Smooth 2-Stage Zoom, Canvas Panning & Edge-Directed Upscaling**: LRU page caching, debounced 2-stage zoom (`BILINEAR` preview -> `LANCZOS` settle), click-and-drag zoomed panning, A/B `✨ Smooth Upscale` (`2x Smooth`, `2x Crisp`, `4x Ultra`, `Auto-Upscale`) with background next-page pre-upscaling, `👾 Aseprite` export, Text-to-Speech (`tts_helper.py`) narration with auto-flip, and Windows Explorer context-menu registration (`register_windows_reader.bat`).
 
 - **✏️ Visual Page Rearranger & Cover Editor (`book_editor.py`) & Aseprite / Photoshop Integration (`dnd_helper.py`)**:
   - Drag & drop page thumbnails to reorder, rotate, smooth-upscale 2x, delete, or click `⭐ Set as Cover`.
@@ -88,14 +88,14 @@ python folder_to_pdf.py "path/to/my_book.pdf" --high-res
 ## 🛠️ Project Structure
 
 ```text
-├── gui.py                        # Desktop GUI (Dark Mode, Dual Tabs, Directory Filters & Duplicate Manager)
+├── gui.py                        # Desktop GUI (Dark Mode, Dual Tabs, Directory Filters, Aseprite & Duplicate Manager)
 ├── folder_to_pdf.py              # Core PDF conversion, archive extraction, 300 DPI re-render & CLI
-├── reader.py / reader.bat        # Built-in Comic & Artbook Reader (Spreads, Zoom, Archive Streaming)
-├── book_editor.py                # Visual Page Rearranger & Cover Editor
+├── reader.py / reader.bat        # Built-in Comic & Artbook Reader (Spreads, 2-Stage Zoom/Pan, Smooth Upscale & Archive Streaming)
+├── book_editor.py                # Visual Page Rearranger, Cover Editor & Multi-Page Aseprite/Photoshop Export
 ├── translator.py                 # Japanese OCR, Vision AI & In-Place Scanlation Engine
-├── dnd_helper.py                 # Windows Drag & Drop + Photoshop / Clip Studio PDF Integration
+├── dnd_helper.py                 # 64-bit Windows Drag & Drop + Aseprite / Photoshop / Clip Studio Integration
 ├── tts_helper.py                 # Offline Text-to-Speech Narration Engine
-├── upscale_helper.py             # AI Page Upscaler & Line-Art Enhancer
+├── upscale_helper.py             # Smooth Anti-Ringing Page Upscaler (OpenCV CIE-LAB, Tiled ONNX & Real-ESRGAN)
 ├── start.bat                     # Interactive GUI launcher with diagnostics logging
 ├── convert_folders_to_pdf.bat    # Drag-and-drop quick folder converter
 ├── register_windows_reader.bat   # Windows Explorer context menu & file association setup
