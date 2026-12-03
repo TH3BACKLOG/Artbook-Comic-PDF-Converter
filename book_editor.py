@@ -13,12 +13,15 @@ Key Features:
 6. Atomic Crash-Safe Saving: Uses pypdfium2 and img2pdf via atomic temp replacement.
 """
 
+import gc
 import io
 import os
 import re
+import stat
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import List, Optional, Tuple, Union
 import tkinter as tk
@@ -54,6 +57,33 @@ def _natural_key(s: str):
     return [int(c) if c.isdigit() else c.lower() for c in re.split(r"(\d+)", s)]
 
 
+def _atomic_replace_file(src_tmp: Path, dst_pdf: Path):
+    """
+    Atomically replaces dst_pdf with src_tmp on Windows, clearing Read-Only attributes
+    if present and retrying briefly across transient Explorer / Defender / Indexer locks.
+    """
+    retry_delays = (0.0, 0.05, 0.10, 0.20, 0.35, 0.50)
+    last_err: Optional[Exception] = None
+    for delay in retry_delays:
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            if dst_pdf.exists():
+                try:
+                    mode = dst_pdf.stat().st_mode
+                    if not (mode & stat.S_IWRITE):
+                        os.chmod(dst_pdf, mode | stat.S_IWRITE)
+                except Exception:
+                    pass
+            os.replace(str(src_tmp), str(dst_pdf))
+            return
+        except PermissionError as err:
+            last_err = err
+            gc.collect()
+    if last_err is not None:
+        raise last_err
+
+
 class PageItem:
     """Represents a single page within the book editor."""
     def __init__(
@@ -80,13 +110,19 @@ class PageItem:
             doc = pdfium.PdfDocument(str(pdf_path))
             try:
                 page = doc.get_page(int(page_idx))
-                if target_size:
-                    pw, ph = page.get_size()
-                    scale = min(target_size[0] / max(1, pw), target_size[1] / max(1, ph))
-                    bitmap = page.render(scale=scale)
-                else:
-                    bitmap = page.render(scale=2.5)
-                img = bitmap.to_pil()
+                try:
+                    if target_size:
+                        pw, ph = page.get_size()
+                        scale = min(target_size[0] / max(1, pw), target_size[1] / max(1, ph))
+                        bitmap = page.render(scale=scale)
+                    else:
+                        bitmap = page.render(scale=2.5)
+                    try:
+                        img = bitmap.to_pil()
+                    finally:
+                        bitmap.close()
+                finally:
+                    page.close()
             finally:
                 doc.close()
         elif self.source_type == "image_file":
@@ -119,23 +155,33 @@ class BookEditorWindow(tk.Toplevel):
         book_source: Union[str, Path],
         dark_mode: bool = True,
         on_save_callback: Optional[callable] = None,
+        on_before_save_callback: Optional[callable] = None,
     ):
         super().__init__(parent)
         self.parent = parent
         self.book_source = Path(book_source)
         self.dark_mode = dark_mode
         self.on_save_callback = on_save_callback
+        self.on_before_save_callback = on_before_save_callback
 
         self.pages: List[PageItem] = []
         self.selected_indices: set[int] = set()
         self.last_selected_index: Optional[int] = None
         self.is_modified = False
+        self._is_loading = False
+        self._closed = False
 
-        # Drag state within grid
+        # Drag & auto-scroll state within grid
         self.dragged_card_index: Optional[int] = None
+        self._collapse_selection_on_click: Optional[int] = None
         self.drag_start_x = 0
         self.drag_start_y = 0
+        self._drag_mouse_xy: Tuple[int, int] = (0, 0)
         self.is_dragging = False
+        self._is_marquee_selecting = False
+        self._marquee_origin_canvas: Tuple[float, float] = (0.0, 0.0)
+        self._marquee_base_selection: set[int] = set()
+        self._autoscroll_after_id: Optional[str] = None
         self._resize_after_id: Optional[str] = None
 
         self.card_bounds: List[Tuple[int, int, int, int]] = []
@@ -157,6 +203,7 @@ class BookEditorWindow(tk.Toplevel):
             self.card_bg = "#252526"
             self.card_selected_bg = "#094771"
             self.card_cover_border = "#e5a00d"
+            self.card_back_cover_border = "#14b8a6"
             self.card_border = "#3e3e42"
             self.text_color = "#cccccc"
             self.text_muted = "#888888"
@@ -166,6 +213,7 @@ class BookEditorWindow(tk.Toplevel):
             self.card_bg = "#ffffff"
             self.card_selected_bg = "#cce8ff"
             self.card_cover_border = "#d48800"
+            self.card_back_cover_border = "#0f766e"
             self.card_border = "#d0d0d0"
             self.text_color = "#111111"
             self.text_muted = "#666666"
@@ -249,6 +297,20 @@ class BookEditorWindow(tk.Toplevel):
             cursor="hand2",
         )
         self.btn_cover.pack(side=tk.LEFT, padx=3)
+
+        self.btn_back_cover = tk.Button(
+            tool_bar,
+            text="🔚 Set as Back Cover",
+            command=self.set_selected_as_back_cover,
+            font=("Segoe UI", 9, "bold"),
+            bg="#0f766e",
+            fg="white",
+            relief=tk.FLAT,
+            padx=9,
+            pady=3,
+            cursor="hand2",
+        )
+        self.btn_back_cover.pack(side=tk.LEFT, padx=3)
 
         self.btn_move_left = tk.Button(
             tool_bar,
@@ -389,6 +451,7 @@ class BookEditorWindow(tk.Toplevel):
             bg=self.bg_color,
             highlightthickness=0,
             bd=0,
+            yscrollincrement=1,
         )
         self.v_scrollbar = ttk.Scrollbar(canvas_frame, orient=tk.VERTICAL, command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=self.v_scrollbar.set)
@@ -407,6 +470,7 @@ class BookEditorWindow(tk.Toplevel):
 
         # Keyboard shortcuts
         self.bind("<Control-s>", lambda e: self.save_pdf())
+        self.bind("<Control-a>", lambda e: self.select_all_pages())
         self.bind("<Delete>", lambda e: self.delete_selected())
         self.bind("<Left>", lambda e: self.move_selected(-1))
         self.bind("<Right>", lambda e: self.move_selected(1))
@@ -421,10 +485,20 @@ class BookEditorWindow(tk.Toplevel):
 
     def _on_mousewheel(self, event):
         if self.canvas.winfo_exists():
-            self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            self.canvas.yview_scroll(int(-65 * (event.delta / 120)), "units")
+
+    def select_all_pages(self):
+        if self.pages:
+            self.selected_indices = set(range(len(self.pages)))
+            self.last_selected_index = 0
+            self.render_grid()
+            self.lbl_status.config(text=f"Selected all {len(self.pages)} pages.")
 
     def _load_book(self):
         """Loads pages from PDF or folder in background thread."""
+        self._is_loading = True
+        self.btn_save.config(state=tk.DISABLED, text="⏳ Loading...")
+        self.btn_save_as.config(state=tk.DISABLED)
         self.lbl_status.config(text="Loading pages and generating previews...")
         self.update_idletasks()
 
@@ -436,23 +510,31 @@ class BookEditorWindow(tk.Toplevel):
                         doc = pdfium.PdfDocument(str(self.book_source))
                         try:
                             for i in range(len(doc)):
+                                if self._closed:
+                                    break
                                 p = PageItem(
                                     source_type="pdf_page",
                                     source_data=(self.book_source, i),
                                     label=f"Page {i + 1}",
                                 )
                                 page_obj = doc.get_page(i)
-                                pw, ph = page_obj.get_size()
-                                p.width, p.height = int(pw), int(ph)
-                                scale = min(self.THUMB_WIDTH / max(1, pw), self.THUMB_HEIGHT / max(1, ph))
-                                bitmap = page_obj.render(scale=scale)
-                                p.thumbnail_image = bitmap.to_pil()
+                                try:
+                                    pw, ph = page_obj.get_size()
+                                    p.width, p.height = int(pw), int(ph)
+                                    scale = min(self.THUMB_WIDTH / max(1, pw), self.THUMB_HEIGHT / max(1, ph))
+                                    bitmap = page_obj.render(scale=scale)
+                                    try:
+                                        p.thumbnail_image = bitmap.to_pil()
+                                    finally:
+                                        bitmap.close()
+                                finally:
+                                    page_obj.close()
                                 pages.append(p)
                         finally:
                             doc.close()
                     except Exception as err:
                         err_msg = str(err)
-                        if self.winfo_exists():
+                        if not self._closed and self.winfo_exists():
                             self.after(0, lambda m=err_msg: messagebox.showerror("Error Loading PDF", m))
             elif self.book_source.is_dir():
                 img_files = sorted(
@@ -460,6 +542,8 @@ class BookEditorWindow(tk.Toplevel):
                     key=lambda x: _natural_key(x.name),
                 )
                 for f in img_files:
+                    if self._closed:
+                        break
                     p = PageItem(source_type="image_file", source_data=f, label=f.name)
                     try:
                         with Image.open(f) as im:
@@ -473,17 +557,25 @@ class BookEditorWindow(tk.Toplevel):
                     pages.append(p)
 
             def _done():
+                self._is_loading = False
+                if self._closed or not self.winfo_exists():
+                    return
+                self.btn_save.config(state=tk.NORMAL, text="💾 Save / Compile PDF")
+                self.btn_save_as.config(state=tk.NORMAL)
                 self.pages = pages
                 if self.pages:
                     self.selected_indices = {0}
                     self.last_selected_index = 0
                 self.lbl_status.config(
-                    text=f"Loaded {len(self.pages)} pages. Page 1 is the COVER. Select pages (Ctrl/Shift+Click) to reorder or import to Aseprite."
+                    text=(
+                        f"Loaded {len(self.pages)} pages. Page 1 = COVER, Last Page = BACK COVER. "
+                        "Ctrl/Shift+Click or drag empty space to multi-select, then drag to move together."
+                    )
                 )
                 self.render_grid()
 
             try:
-                if self.winfo_exists():
+                if not self._closed and self.winfo_exists():
                     self.after(0, _done)
             except Exception:
                 pass
@@ -519,10 +611,18 @@ class BookEditorWindow(tk.Toplevel):
 
             is_selected = idx in self.selected_indices
             is_cover = (idx == 0)
+            is_back_cover = (len(self.pages) > 1 and idx == len(self.pages) - 1)
 
             bg = self.card_selected_bg if is_selected else self.card_bg
-            border_color = self.card_cover_border if is_cover else (self.accent_color if is_selected else self.card_border)
-            border_width = 3 if (is_cover or is_selected) else 1
+            if is_cover:
+                border_color = self.card_cover_border
+            elif is_back_cover:
+                border_color = self.card_back_cover_border
+            elif is_selected:
+                border_color = self.accent_color
+            else:
+                border_color = self.card_border
+            border_width = 3 if (is_cover or is_back_cover or is_selected) else 1
 
             self.canvas.create_rectangle(
                 card_x1 - 4, card_y1 - 4, card_x2 + 4, card_y2 + 4,
@@ -545,6 +645,9 @@ class BookEditorWindow(tk.Toplevel):
             if is_cover:
                 badge_text = "★ COVER (Page 1)"
                 badge_color = "#e5a00d"
+            elif is_back_cover:
+                badge_text = f"🔚 BACK COVER (Page {idx + 1})"
+                badge_color = self.card_back_cover_border
             else:
                 badge_text = f"Page {idx + 1}"
                 badge_color = self.accent_color if is_selected else self.text_color
@@ -582,31 +685,149 @@ class BookEditorWindow(tk.Toplevel):
                 return idx
         return None
 
+    def _get_drop_slot_at_pos(self, x: int, y: int) -> Tuple[int, Optional[Tuple[float, float, float]]]:
+        """
+        Determines the exact page insertion slot (0 .. len(self.pages)) for cursor (x, y)
+        and returns (slot_index, (line_x, line_y1, line_y2)).
+        """
+        if not self.card_bounds:
+            return 0, None
+        cx = self.canvas.canvasx(x)
+        cy = self.canvas.canvasy(y)
+
+        # Find closest card by vertical row band first, then horizontal distance
+        best_idx = 0
+        best_score = float("inf")
+        for idx, (x1, y1, x2, y2) in enumerate(self.card_bounds):
+            if y1 <= cy <= y2:
+                dy = 0.0
+            else:
+                dy = min(abs(cy - y1), abs(cy - y2)) * 4.0
+            if x1 <= cx <= x2:
+                dx = 0.0
+            else:
+                dx = min(abs(cx - x1), abs(cx - x2))
+            score = dy + dx
+            if score < best_score:
+                best_score = score
+                best_idx = idx
+
+        x1, y1, x2, y2 = self.card_bounds[best_idx]
+        mid_x = (x1 + x2) / 2.0
+        if cx <= mid_x:
+            return best_idx, (x1 - 3, y1, y2)
+        return best_idx + 1, (x2 + 3, y1, y2)
+
+    def _stop_autoscroll(self):
+        if self._autoscroll_after_id is not None:
+            try:
+                self.after_cancel(self._autoscroll_after_id)
+            except Exception:
+                pass
+            self._autoscroll_after_id = None
+
+    def _ensure_autoscroll_running(self):
+        if self._autoscroll_after_id is None and not self._closed and self.winfo_exists():
+            self._autoscroll_after_id = self.after(25, self._autoscroll_tick)
+
+    def _autoscroll_tick(self):
+        self._autoscroll_after_id = None
+        if self._closed or not self.winfo_exists() or not self.canvas.winfo_exists():
+            return
+        if not (self.is_dragging or self._is_marquee_selecting):
+            return
+
+        mx, my = self._drag_mouse_xy
+        ch = max(1, self.canvas.winfo_height())
+        edge_zone = 65
+        scroll_px = 0
+
+        if my < edge_zone:
+            intensity = min(3.2, (edge_zone - my) / 20.0)
+            top_frac, _ = self.canvas.yview()
+            if top_frac > 0.0:
+                scroll_px = -max(3, int(round(intensity * 13)))
+        elif my > ch - edge_zone:
+            intensity = min(3.2, (my - (ch - edge_zone)) / 20.0)
+            _, bot_frac = self.canvas.yview()
+            if bot_frac < 1.0:
+                scroll_px = max(3, int(round(intensity * 13)))
+
+        if scroll_px != 0:
+            self.canvas.yview_scroll(scroll_px, "units")
+            if self.is_dragging:
+                self._update_drag_visuals(mx, my)
+            elif self._is_marquee_selecting:
+                self._update_marquee_visuals(mx, my)
+
+        self._autoscroll_after_id = self.after(25, self._autoscroll_tick)
+
+    def _scroll_card_into_view(self, idx: int):
+        if not (0 <= idx < len(self.card_bounds)) or not self.canvas.winfo_exists():
+            return
+        self.update_idletasks()
+        sr = self.canvas.cget("scrollregion")
+        if not sr:
+            return
+        parts = [float(v) for v in str(sr).split()]
+        if len(parts) != 4 or parts[3] <= 0:
+            return
+        total_h = parts[3]
+        ch = max(1, self.canvas.winfo_height())
+        if total_h <= ch:
+            return
+        _, y1, _, y2 = self.card_bounds[idx]
+        top_y = self.canvas.canvasy(0)
+        bot_y = top_y + ch
+        if y1 < top_y + 10:
+            self.canvas.yview_moveto(max(0.0, (y1 - 15) / total_h))
+        elif y2 > bot_y - 10:
+            self.canvas.yview_moveto(min(1.0, (y2 - ch + 15) / total_h))
+
     def _on_canvas_press(self, event):
         idx = self._get_card_at_pos(event.x, event.y)
         self.drag_start_x = event.x
         self.drag_start_y = event.y
+        self._drag_mouse_xy = (event.x, event.y)
         self.is_dragging = False
+        self._is_marquee_selecting = False
+        self._collapse_selection_on_click = None
+        ctrl_held = bool(event.state & 0x0004)
+        shift_held = bool(event.state & 0x0001)
 
         if idx is not None:
             self.dragged_card_index = idx
-            ctrl_held = bool(event.state & 0x0004)
-            shift_held = bool(event.state & 0x0001)
             if shift_held and self.last_selected_index is not None:
                 lo, hi = sorted((self.last_selected_index, idx))
-                self.selected_indices = set(range(lo, hi + 1))
+                if ctrl_held:
+                    self.selected_indices.update(range(lo, hi + 1))
+                else:
+                    self.selected_indices = set(range(lo, hi + 1))
+                self.render_grid()
             elif ctrl_held:
-                if idx in self.selected_indices:
+                if idx in self.selected_indices and len(self.selected_indices) > 1:
                     self.selected_indices.remove(idx)
                 else:
                     self.selected_indices.add(idx)
                 self.last_selected_index = idx
+                self.render_grid()
             else:
-                self.selected_indices = {idx}
-                self.last_selected_index = idx
-            self.render_grid()
+                if idx in self.selected_indices and len(self.selected_indices) > 1:
+                    # Keep multi-selection intact in case user starts dragging the group!
+                    self._collapse_selection_on_click = idx
+                else:
+                    self.selected_indices = {idx}
+                    self.last_selected_index = idx
+                    self.render_grid()
         else:
             self.dragged_card_index = None
+            self._is_marquee_selecting = True
+            self._marquee_origin_canvas = (self.canvas.canvasx(event.x), self.canvas.canvasy(event.y))
+            self._marquee_base_selection = set(self.selected_indices) if (ctrl_held or shift_held) else set()
+            if not (ctrl_held or shift_held) and self.selected_indices:
+                self.selected_indices.clear()
+                self.render_grid()
+            self._ensure_autoscroll_running()
 
     def _on_canvas_right_click(self, event):
         idx = self._get_card_at_pos(event.x, event.y)
@@ -627,42 +848,131 @@ class BookEditorWindow(tk.Toplevel):
         menu.add_command(label="🖌️ Open Page in Clip Studio Paint", command=self.open_selected_in_clip_studio)
         menu.add_separator()
         menu.add_command(label="⭐ Set as Cover (Move to Page 1)", command=self.set_selected_as_cover)
+        menu.add_command(label="🔚 Set as Back Cover (Move to Last Page)", command=self.set_selected_as_back_cover)
         menu.add_command(label="✨ Smooth Upscale 2x", command=self.upscale_selected_pages)
         menu.add_command(label="🔄 Rotate 90°", command=self.rotate_selected)
         menu.add_separator()
         menu.add_command(label="🗑️ Delete Selected Page(s)", command=self.delete_selected)
         menu.tk_popup(event.x_root, event.y_root)
 
+    def _update_drag_visuals(self, x: int, y: int):
+        self.canvas.delete("drag_indicator")
+        slot_idx, line_coords = self._get_drop_slot_at_pos(x, y)
+        if line_coords is not None:
+            lx, ly1, ly2 = line_coords
+            self.canvas.create_line(
+                lx, ly1, lx, ly2,
+                fill="#00ffcc", width=4, tags="drag_indicator"
+            )
+            self.canvas.create_oval(
+                lx - 5, ly1 - 4, lx + 5, ly1 + 6,
+                fill="#00ffcc", outline="", tags="drag_indicator"
+            )
+        cnt = len(self.selected_indices)
+        cx = self.canvas.canvasx(x)
+        cy = self.canvas.canvasy(y)
+        badge_lbl = f"📄 Moving {cnt} pages" if cnt > 1 else f"📄 Moving Page {(min(self.selected_indices) + 1) if self.selected_indices else 1}"
+        tid = self.canvas.create_text(
+            cx + 18, cy + 14,
+            text=badge_lbl,
+            anchor=tk.NW,
+            font=("Segoe UI", 9, "bold"),
+            fill="#ffffff",
+            tags="drag_indicator",
+        )
+        bbox = self.canvas.bbox(tid)
+        if bbox:
+            bg_id = self.canvas.create_rectangle(
+                bbox[0] - 6, bbox[1] - 3, bbox[2] + 6, bbox[3] + 3,
+                fill="#007acc", outline="#00ffcc", width=1, tags="drag_indicator"
+            )
+            self.canvas.tag_lower(bg_id, tid)
+
+    def _update_marquee_visuals(self, x: int, y: int):
+        ox, oy = self._marquee_origin_canvas
+        cx = self.canvas.canvasx(x)
+        cy = self.canvas.canvasy(y)
+        rx1, ry1 = min(ox, cx), min(oy, cy)
+        rx2, ry2 = max(ox, cx), max(oy, cy)
+
+        hit = set(self._marquee_base_selection)
+        for idx, (bx1, by1, bx2, by2) in enumerate(self.card_bounds):
+            if not (bx2 < rx1 or bx1 > rx2 or by2 < ry1 or by1 > ry2):
+                hit.add(idx)
+
+        if hit != self.selected_indices:
+            self.selected_indices = hit
+            self.render_grid()
+
+        self.canvas.delete("marquee_rect")
+        self.canvas.create_rectangle(
+            rx1, ry1, rx2, ry2,
+            outline="#00b4ff", width=2, dash=(5, 3), tags="marquee_rect"
+        )
+
     def _on_canvas_drag(self, event):
+        self._drag_mouse_xy = (event.x, event.y)
+
+        if self._is_marquee_selecting:
+            self._update_marquee_visuals(event.x, event.y)
+            self._ensure_autoscroll_running()
+            return
+
         if self.dragged_card_index is None:
             return
         dist = ((event.x - self.drag_start_x) ** 2 + (event.y - self.drag_start_y) ** 2) ** 0.5
         if dist > 8 and not self.is_dragging:
             self.is_dragging = True
+            self._collapse_selection_on_click = None
+            if self.dragged_card_index not in self.selected_indices:
+                self.selected_indices = {self.dragged_card_index}
+            self._ensure_autoscroll_running()
 
         if self.is_dragging:
-            target_idx = self._get_card_at_pos(event.x, event.y)
-            if target_idx is not None and target_idx != self.dragged_card_index:
-                self.canvas.delete("drag_indicator")
-                x1, y1, x2, y2 = self.card_bounds[target_idx]
-                self.canvas.create_line(
-                    x1 - 2, y1, x1 - 2, y2,
-                    fill="#00ffcc", width=4, tags="drag_indicator"
-                )
+            self._update_drag_visuals(event.x, event.y)
 
     def _on_canvas_release(self, event):
+        self._stop_autoscroll()
         self.canvas.delete("drag_indicator")
-        if self.is_dragging and self.dragged_card_index is not None:
-            target_idx = self._get_card_at_pos(event.x, event.y)
-            if target_idx is not None and target_idx != self.dragged_card_index:
-                item = self.pages.pop(self.dragged_card_index)
-                self.pages.insert(target_idx, item)
-                self.selected_indices = {target_idx}
-                self.last_selected_index = target_idx
-                self.is_modified = True
-                self.render_grid()
+        self.canvas.delete("marquee_rect")
+
+        if self._is_marquee_selecting:
+            self._is_marquee_selecting = False
+            if self.selected_indices:
+                self.last_selected_index = min(self.selected_indices)
+                self.lbl_status.config(text=f"Selected {len(self.selected_indices)} page(s).")
+            return
+
+        if self.is_dragging and self.dragged_card_index is not None and self.selected_indices:
+            insert_slot, _ = self._get_drop_slot_at_pos(event.x, event.y)
+            moving_indices = sorted(i for i in self.selected_indices if 0 <= i < len(self.pages))
+            if moving_indices:
+                moving_set = set(moving_indices)
+                moving_items = [self.pages[i] for i in moving_indices]
+                remaining_items = [p for i, p in enumerate(self.pages) if i not in moving_set]
+                dest_pos = sum(1 for i in range(min(insert_slot, len(self.pages))) if i not in moving_set)
+                new_pages = remaining_items[:dest_pos] + moving_items + remaining_items[dest_pos:]
+
+                if [id(p) for p in new_pages] != [id(p) for p in self.pages]:
+                    self.pages = new_pages
+                    self.selected_indices = set(range(dest_pos, dest_pos + len(moving_items)))
+                    self.last_selected_index = dest_pos
+                    self.is_modified = True
+                    self.render_grid()
+                    if len(moving_items) == 1:
+                        self.lbl_status.config(text=f"Moved page to Page {dest_pos + 1}.")
+                    else:
+                        self.lbl_status.config(
+                            text=f"Moved {len(moving_items)} pages to Pages {dest_pos + 1}–{dest_pos + len(moving_items)}."
+                        )
+        elif self._collapse_selection_on_click is not None:
+            self.selected_indices = {self._collapse_selection_on_click}
+            self.last_selected_index = self._collapse_selection_on_click
+            self.render_grid()
+
         self.is_dragging = False
         self.dragged_card_index = None
+        self._collapse_selection_on_click = None
 
     def _on_canvas_double_click(self, event):
         idx = self._get_card_at_pos(event.x, event.y)
@@ -691,31 +1001,79 @@ class BookEditorWindow(tk.Toplevel):
             messagebox.showinfo("Select a Page", "Please click on a page card first to set it as cover.", parent=self)
             return
 
-        idx = min(self.selected_indices)
-        if idx == 0:
-            messagebox.showinfo("Already Cover", "Page 1 is already the cover.", parent=self)
+        moving = sorted(i for i in self.selected_indices if 0 <= i < len(self.pages))
+        if not moving:
+            return
+        if moving == list(range(len(moving))):
+            messagebox.showinfo("Already Cover", "Selected page(s) are already at the front cover position.", parent=self)
             return
 
-        item = self.pages.pop(idx)
-        self.pages.insert(0, item)
-        self.selected_indices = {0}
+        moving_set = set(moving)
+        front_items = [self.pages[i] for i in moving]
+        rest_items = [p for i, p in enumerate(self.pages) if i not in moving_set]
+        self.pages = front_items + rest_items
+        self.selected_indices = set(range(len(front_items)))
         self.last_selected_index = 0
         self.is_modified = True
         self.render_grid()
-        self.lbl_status.config(text="Page moved to Cover (Page 1) successfully!")
+        self.canvas.yview_moveto(0.0)
+        self.lbl_status.config(text="Moved selected page(s) to Front Cover (Page 1)!")
+
+    def set_selected_as_back_cover(self):
+        if not self.selected_indices:
+            messagebox.showinfo("Select a Page", "Please click on a page card first to set it as the back cover.", parent=self)
+            return
+
+        moving = sorted(i for i in self.selected_indices if 0 <= i < len(self.pages))
+        if not moving:
+            return
+        n = len(self.pages)
+        target_range = list(range(n - len(moving), n))
+        if moving == target_range:
+            messagebox.showinfo("Already Back Cover", "Selected page(s) are already at the back cover position.", parent=self)
+            return
+
+        moving_set = set(moving)
+        back_items = [self.pages[i] for i in moving]
+        rest_items = [p for i, p in enumerate(self.pages) if i not in moving_set]
+        self.pages = rest_items + back_items
+        self.selected_indices = set(target_range)
+        self.last_selected_index = n - 1
+        self.is_modified = True
+        self.render_grid()
+        self.canvas.yview_moveto(1.0)
+        self.lbl_status.config(text=f"Moved selected page(s) to Back Cover (Page {n})!")
 
     def move_selected(self, delta: int):
-        if not self.selected_indices:
+        if not self.selected_indices or delta == 0:
             return
-        idx = min(self.selected_indices)
-        new_idx = idx + delta
-        if 0 <= new_idx < len(self.pages):
-            item = self.pages.pop(idx)
-            self.pages.insert(new_idx, item)
-            self.selected_indices = {new_idx}
-            self.last_selected_index = new_idx
+        valid = sorted(i for i in self.selected_indices if 0 <= i < len(self.pages))
+        if not valid:
+            return
+
+        new_sel = set(valid)
+        changed = False
+        if delta < 0:
+            for idx in valid:
+                if idx > 0 and (idx - 1) not in new_sel:
+                    self.pages[idx - 1], self.pages[idx] = self.pages[idx], self.pages[idx - 1]
+                    new_sel.remove(idx)
+                    new_sel.add(idx - 1)
+                    changed = True
+        else:
+            for idx in reversed(valid):
+                if idx < len(self.pages) - 1 and (idx + 1) not in new_sel:
+                    self.pages[idx + 1], self.pages[idx] = self.pages[idx], self.pages[idx + 1]
+                    new_sel.remove(idx)
+                    new_sel.add(idx + 1)
+                    changed = True
+
+        if changed:
+            self.selected_indices = new_sel
+            self.last_selected_index = min(new_sel) if delta < 0 else max(new_sel)
             self.is_modified = True
             self.render_grid()
+            self._scroll_card_into_view(self.last_selected_index)
 
     def rotate_selected(self):
         if not self.selected_indices:
@@ -945,16 +1303,22 @@ class BookEditorWindow(tk.Toplevel):
     # --- Saving & Compiling ---
 
     def save_pdf(self):
+        if self._is_loading:
+            return
         if self.book_source.is_file() and self.book_source.suffix.lower() == ".pdf":
             self._compile_to_pdf(self.book_source)
         else:
             self.save_as_pdf()
 
     def save_as_pdf(self):
+        if self._is_loading:
+            return
         initial_name = f"{self.book_source.stem} [Updated].pdf"
+        initial_dir = self.book_source.parent if self.book_source.is_file() else self.book_source
         out_path = filedialog.asksaveasfilename(
             parent=self,
             title="Save Compiled PDF As...",
+            initialdir=str(initial_dir) if initial_dir.exists() else None,
             initialfile=initial_name,
             filetypes=[("PDF Document", "*.pdf")],
             defaultextension=".pdf",
@@ -969,6 +1333,7 @@ class BookEditorWindow(tk.Toplevel):
             return
 
         self.btn_save.config(state=tk.DISABLED, text="Saving PDF...")
+        self.btn_save_as.config(state=tk.DISABLED)
         self.lbl_status.config(text="Compiling pages into PDF...")
         self.update_idletasks()
 
@@ -977,6 +1342,7 @@ class BookEditorWindow(tk.Toplevel):
             tmp_target_pdf: Optional[Path] = None
             opened_docs = {}
             new_doc = None
+            final_target = Path(target_pdf)
             try:
                 if not pdfium:
                     raise RuntimeError("pypdfium2 is required to compile PDF documents.")
@@ -1014,10 +1380,10 @@ class BookEditorWindow(tk.Toplevel):
                         finally:
                             page_doc.close()
 
-                target_pdf.parent.mkdir(parents=True, exist_ok=True)
+                final_target.parent.mkdir(parents=True, exist_ok=True)
                 with tempfile.NamedTemporaryFile(
-                    dir=str(target_pdf.parent),
-                    prefix=f".{target_pdf.stem}_",
+                    dir=str(final_target.parent),
+                    prefix=f".{final_target.stem}_",
                     suffix=".tmp.pdf",
                     delete=False,
                 ) as out_tmp:
@@ -1030,17 +1396,135 @@ class BookEditorWindow(tk.Toplevel):
                 for doc in opened_docs.values():
                     doc.close()
                 opened_docs.clear()
+                gc.collect()
 
-                os.replace(str(tmp_target_pdf), str(target_pdf))
-                tmp_target_pdf = None
+                # Notify any parent Reader window to release open PDF handles before replacing
+                if self.on_before_save_callback and self.winfo_exists():
+                    pre_evt = threading.Event()
 
-                def _success():
+                    def _run_pre_save():
+                        try:
+                            self.on_before_save_callback(final_target)
+                        except Exception:
+                            pass
+                        finally:
+                            pre_evt.set()
+
+                    self.after(0, _run_pre_save)
+                    pre_evt.wait(timeout=2.0)
+
+                user_cancelled = False
+                while True:
+                    try:
+                        if tmp_target_pdf.parent.resolve() != final_target.parent.resolve():
+                            # Cross-directory / cross-drive Save As fallback: stage in final_target.parent first
+                            final_target.parent.mkdir(parents=True, exist_ok=True)
+                            with tempfile.NamedTemporaryFile(
+                                dir=str(final_target.parent),
+                                prefix=f".{final_target.stem}_",
+                                suffix=".tmp.pdf",
+                                delete=False,
+                            ) as moved_tmp:
+                                staged_tmp = Path(moved_tmp.name)
+                            staged_tmp.write_bytes(tmp_target_pdf.read_bytes())
+                            tmp_target_pdf.unlink(missing_ok=True)
+                            tmp_target_pdf = staged_tmp
+
+                        _atomic_replace_file(tmp_target_pdf, final_target)
+                        tmp_target_pdf = None
+                        break
+                    except PermissionError as perm_err:
+                        if self._closed or not self.winfo_exists():
+                            raise perm_err
+
+                        prompt_evt = threading.Event()
+                        choice_holder: dict = {"action": "abort", "new_path": None}
+
+                        def _prompt_locked(locked_path=final_target):
+                            try:
+                                retry = messagebox.askretrycancel(
+                                    "PDF Open in Another Program",
+                                    f"Cannot overwrite '{locked_path.name}' because it is currently open in another "
+                                    f"window or PDF viewer (such as an open Reader window, Microsoft Edge, Adobe Acrobat, "
+                                    f"or Windows Explorer's Preview Pane).\n\n"
+                                    f"• Close the other viewer window and click 'Retry' to overwrite '{locked_path.name}' immediately.\n"
+                                    f"• Or click 'Cancel' to save your compiled book as a new PDF file without losing your changes.",
+                                    parent=self,
+                                )
+                                if retry:
+                                    choice_holder["action"] = "retry"
+                                else:
+                                    alt_out = filedialog.asksaveasfilename(
+                                        parent=self,
+                                        title="Save Compiled PDF As New File...",
+                                        initialdir=str(locked_path.parent),
+                                        initialfile=f"{locked_path.stem} [Updated].pdf",
+                                        filetypes=[("PDF Document", "*.pdf")],
+                                        defaultextension=".pdf",
+                                    )
+                                    if alt_out:
+                                        choice_holder["action"] = "save_as"
+                                        choice_holder["new_path"] = Path(alt_out)
+                                    else:
+                                        choice_holder["action"] = "abort"
+                            finally:
+                                prompt_evt.set()
+
+                        self.after(0, _prompt_locked)
+                        prompt_evt.wait()
+
+                        if choice_holder["action"] == "retry":
+                            continue
+                        elif choice_holder["action"] == "save_as" and choice_holder["new_path"] is not None:
+                            final_target = choice_holder["new_path"]
+                            continue
+                        else:
+                            user_cancelled = True
+                            break
+
+                if user_cancelled:
+                    def _cancelled():
+                        if not self.winfo_exists():
+                            return
+                        self.btn_save.config(state=tk.NORMAL, text="💾 Save / Compile PDF")
+                        self.btn_save_as.config(state=tk.NORMAL)
+                        self.lbl_status.config(text="Save cancelled — close any external viewer holding the PDF and click Save again.")
+
+                    if self.winfo_exists():
+                        self.after(0, _cancelled)
+                    return
+
+                def _success(saved_path=final_target):
+                    if not self.winfo_exists():
+                        return
+                    # Re-point in-memory page items to the newly saved PDF so subsequent saves
+                    # in the same editor session use the updated page order cleanly.
+                    self.book_source = saved_path
+                    self.title(f"Visual Page Rearranger & Cover Editor - {saved_path.name}")
+                    self.lbl_title.config(text=f"Editing: {saved_path.name}")
+                    for idx, p in enumerate(self.pages):
+                        old_rot = p.rotation
+                        if p.source_type == "pil_image" and isinstance(p.source_data, Image.Image):
+                            try:
+                                p.source_data.close()
+                            except Exception:
+                                pass
+                        if old_rot != 0 and p.thumbnail_image is not None:
+                            p.thumbnail_image = p.thumbnail_image.rotate(-old_rot, expand=True)
+                            p.photo_image = None
+                        p.source_type = "pdf_page"
+                        p.source_data = (saved_path, idx)
+                        p.rotation = 0
+                        p._cached_rot = 0
+
                     self.btn_save.config(state=tk.NORMAL, text="💾 Save / Compile PDF")
+                    self.btn_save_as.config(state=tk.NORMAL)
                     self.is_modified = False
-                    self.lbl_status.config(text=f"Successfully saved: {target_pdf.name}")
-                    messagebox.showinfo("Save Complete", f"PDF successfully compiled and saved to:\n{target_pdf}", parent=self)
+                    self.render_grid()
+                    self.lbl_status.config(text=f"Successfully saved: {saved_path.name}")
+                    messagebox.showinfo("Save Complete", f"PDF successfully compiled and saved to:\n{saved_path}", parent=self)
                     if self.on_save_callback:
-                        self.on_save_callback(target_pdf)
+                        self.on_save_callback(saved_path)
 
                 if self.winfo_exists():
                     self.after(0, _success)
@@ -1049,7 +1533,10 @@ class BookEditorWindow(tk.Toplevel):
                 err_msg = str(err)
 
                 def _fail(m=err_msg):
+                    if not self.winfo_exists():
+                        return
                     self.btn_save.config(state=tk.NORMAL, text="💾 Save / Compile PDF")
+                    self.btn_save_as.config(state=tk.NORMAL)
                     messagebox.showerror("Error Saving PDF", m, parent=self)
 
                 if self.winfo_exists():
@@ -1090,4 +1577,6 @@ class BookEditorWindow(tk.Toplevel):
                 return
             elif confirm is None:
                 return
+        self._stop_autoscroll()
+        self._closed = True
         self.destroy()

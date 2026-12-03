@@ -2,8 +2,8 @@
 
 ## 1. Project Overview & Scope
 - **Repository**: [TH3BACKLOG/Artbook-Comic-PDF-Converter](https://github.com/TH3BACKLOG/Artbook-Comic-PDF-Converter)
-- **Local Directory**: `F:\0. Books\0. Artbook-Comic-PDF-Converter`
-- **Parent Library Workspace**: `F:\0. Books`
+- **Local Directory**: `D:\Books\0. Artbook-Comic-PDF-Converter`
+- **Parent Library Workspace**: `D:\Books` (with companion studio at `D:\Books\Sprites`)
 - **Primary Function**:
   1. Batch convert image scan folders (JPG, PNG, WEBP, etc.) and comic book archives (`.cbr`, `.cbz`, `.rar`, `.7z`) into high-quality, perfectly paginated artbook/comic PDFs.
   2. Directly translate existing PDF artbooks/comics (Japanese/raw foreign scans) into English without requiring manual image extraction.
@@ -63,9 +63,10 @@
   - Top `📁 Directory Filter` toolbar on both Folders and PDFs tabs (`All Directories (N)` + discovered relative subfolders) with `Clear`, `☑ Select Directory`, and `📁 Move Selected...` buttons.
   - Right-click context menu & toolbar actions to isolate loose scan images into a subfolder (`📂 Separate N Loose Images into Subfolder...`) or move selected folders/files into categorized directories (`📁 Move Selected to Subfolder...`).
   - `📁 Preserve subfolder directory structure in custom output` toggle mirrors relative subfolder hierarchies inside custom output directories.
-- **Aseprite Integration**:
+- **Aseprite & Sprite/Anatomy Studio Integration**:
   - Action bar `👾 Import Image(s) to Aseprite...` file picker, per-tab `👾 Aseprite` toolbar buttons, and right-click context menu options on both Folders/Archives and Existing PDFs tabs.
   - Supports flexible PDF page range expressions (`1`, `1-4`, `1,3,5`) via `_parse_page_spec()`, exporting crisp 200 DPI lossless PNG copies to `DRAG_TEMP_DIR` before launching Aseprite.
+  - Top-bar `🧩 Sprite & Anatomy Studio` launcher button and right-click `"🧩 Open in Sprite & Anatomy Studio"` context menu actions to open folders or PDFs directly in `D:\Books\Sprites\sprite_anatomy_studio.py`.
 - **Persistent Settings & Drive Validation**:
   - Automatically loads and saves user preferences to `settings.json` (theme, quality, DPI, overwrite, deletion preferences, directories, translation modes, and duplicate filters).
   - Validates drive-letter anchors on startup and via `_resolve_validated_custom_out()` before batch runs so unplugged or remapped drives never trigger `[WinError 3]`.
@@ -103,22 +104,23 @@
 - Automatically persists all user selections, quality presets, DPI, deletion settings, output directory paths, translation settings, and duplicate search configurations. Ignored by git.
 
 ### `book_editor.py` (Visual Page Rearranger & Book Editor)
-- Visual gallery of page thumbnails with `[★ COVER]` badge and multi-selection (`Shift+Click`, `Ctrl+Click`).
-- Drag & drop reordering of pages directly within the grid; window-scoped `<MouseWheel>` scrolling.
-- `⭐ Set as Cover (Move to First)` button and `✨ Smooth Upscale 2x` page enhancement button.
-- Inbound Windows Drag & Drop: Drag photos (JPG, PNG, WEBP, etc.) from Windows File Explorer directly onto the grid to insert them into the PDF.
+- Visual gallery of page thumbnails with `[★ COVER (Page 1)]` and `[🔚 BACK COVER (Page N)]` badges and multi-selection (`Shift+Click`, `Ctrl+Click`, `Ctrl+A`, and empty-space rubber-band marquee drag).
+- Multi-page drag & drop and `◀ Left` / `▶ Right` block reordering with live cyan insertion-slot indicators, floating page-count drag badge, cursor-following smooth edge **auto-scroll**, and window-scoped `<MouseWheel>` scrolling.
+- `⭐ Set as Cover` (Move to First), `🔚 Set as Back Cover` (Move to Last), and `✨ Smooth Upscale 2x` page enhancement buttons & right-click menu actions.
+- Inbound Windows Drag & Drop: Drag photos (JPG, PNG, WEBP, etc.) or PDFs from Windows File Explorer directly onto the grid to insert them into the PDF.
 - External Editor Export: `👾 Import to Aseprite` button & right-click card menu (exports single or multi-selected pages as lossless PNGs to `DRAG_TEMP_DIR`), plus `🎨 Open in Photoshop` / Clip Studio single-page PDF export and outbound drag-out.
-- Atomic lossless compilation & saving using `pypdfium2`, `img2pdf`, and `os.replace` via temporary file so interrupted writes never corrupt the target PDF.
+- Lock-hardened atomic lossless compilation & saving (`_atomic_replace_file`) using `pypdfium2`, `img2pdf`, Read-Only attribute clearing, transient lock retries, interactive Retry / Save-As lock recovery, and post-save page re-indexing so interrupted writes or open viewers never corrupt or lose edits.
 
 ### `reader.py` & `reader.bat` (Built-in Comic & Artbook Reader)
 - Lightweight, high-speed reader (Sumatra PDF alternative) powered by `pypdfium2` and Pillow.
+- **Lock-Free Disk PDF Viewing & Auto-Reload**: Opens and closes `pypdfium2` disk handles on demand (`_borrow_pdf_doc`) so `.pdf` files are never locked on disk while open in the Reader, and automatically reloads on `<FocusIn>` if edited externally.
 - **Fast Caching & Smooth Zoom/Pan**:
-  - `O(1)` PDF page dimension queries (`_get_page_dimensions`) without decoding bitmaps.
+  - Pre-populated `O(1)` PDF page dimension queries (`_get_page_dimensions`) without decoding bitmaps.
   - LRU raw page render cache (`_raw_page_cache`) and cached spread composition.
   - Debounced `<Configure>` window resize and 2-stage zoom (`BILINEAR` immediate interactive preview -> crisp `LANCZOS` settle after 90ms).
   - Click-and-drag canvas panning when zoomed in (`> 102%`).
-- Single page & double-page spread modes (Western Left-to-Right and Manga Right-to-Left).
-- **Spread Alignment & Auto Landscape Splashes**: 1-click toolbar button (`★ Cover Alone`, `📖 1-2 Paired`, `📘 Cover + Back`) and hotkey (`C` / `O`), plus automatic standalone display for wide 2-page panorama scans (`width > height * 1.15`).
+- Single page & double-page spread modes defaulting to **Left-to-Right (`📖 LTR →`, lower page on left, higher page on right)** with 1-click toggle to **Manga Right-to-Left (`📖 RTL ←`)**.
+- **Spread Alignment & Auto Landscape Splashes**: 1-click toolbar button (`★ Cover Alone`, `📖 1-2 Paired`, `📘 Cover + Back`) and hotkey (`C` / `O`), using sequential non-overlapping spread grouping so wide 2-page panorama scans (`width > height * 1.15`) stand alone without shifting subsequent page pairs.
 - **Smooth Upscaling & Background Pre-Upscaling**:
   - `✨ Smooth Upscale` A/B toggle button (`U` key) supporting both single pages and double-page spreads.
   - Right-click preset menu on the upscale button (`2x Smooth`, `2x Crisp`, `4x Ultra`, `Auto-Upscale`) and background next-page pre-upscaling.
@@ -187,3 +189,6 @@
 21. **Directory Filtering, Separation & Subfolder Structure Preservation**: Sortable `Directory / Subfolder` columns, `📁 Directory Filter` toolbars, `📂 Separate Loose Images into Subfolder...`, `📁 Move Selected...`, and `--preserve-dir-structure`.
 22. **Aseprite Image & Page Import (`dnd_helper.py`, `gui.py`, `reader.py`, `book_editor.py`)**: Automatic Aseprite path discovery (Steam libraries across drives, standalone paths, and Registry), safe lossless PNG page/scan export, `Ctrl+Drag` PNG drag-out, and one-click `👾 Aseprite` import across the GUI, Reader, and Visual Book Editor.
 23. **64-Bit Stability & Diagnostics Hardening**: Fixed 64-bit `ctypes` `WNDPROC` pointer truncation in `dnd_helper.py`, Python 3 exception closure captures across UI threads, deferred exception hook installation, and automatic `> 10 MB` `logs\error.log` trimming in `start.bat`.
+24. **Lock-Free PDF Viewing & Hardened Atomic Saving (`reader.py`, `book_editor.py`)**: On-demand `pypdfium2` handle borrowing (`_borrow_pdf_doc`) with `<FocusIn>` external-modification auto-reload in `reader.py`, paired with Read-Only clearing, transient lock retries, Retry/Save-As lock recovery, and post-save page re-indexing in `book_editor.py`.
+25. **Multi-Page Drag Reordering, Cursor Auto-Scroll & Back Cover (`book_editor.py`)**: Added `[🔚 BACK COVER]` badge & `🔚 Set as Back Cover` action, marquee box selection, multi-page drag-and-drop & `◀ Left`/`▶ Right` block movement, and smooth viewport edge auto-scrolling while dragging.
+26. **Unified Sprite & Anatomy Studio Integration (`gui.py` + `D:\Books\Sprites\sprite_anatomy_studio.py`)**: Integrated 1-click toolbar & context-menu launch into the companion 3-tab Sprite & Anatomy Studio (Anatomy/Sprite Photo Splitter with border-flood BG removal & grid slicing, Sprite Sheet `.PNG`/`.JSON` + 300 DPI PDF Builder, and Weapons Fighter / 3D Loomis Head Generators).

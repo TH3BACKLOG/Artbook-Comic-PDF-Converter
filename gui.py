@@ -486,6 +486,14 @@ class PDFConverterApp:
         dupe_btn = ttk.Button(top_frame, text="🧹 Find & Delete Duplicates...", style="Action.TButton", command=self.open_duplicate_manager)
         dupe_btn.pack(side=tk.LEFT, padx=(6, 0))
 
+        studio_btn = ttk.Button(
+            top_frame,
+            text="🧩 Sprite & Anatomy Studio",
+            style="Action.TButton",
+            command=self.open_sprite_anatomy_studio
+        )
+        studio_btn.pack(side=tk.LEFT, padx=(6, 0))
+
         self.theme_btn = ttk.Button(
             top_frame,
             text="☀️ Light Mode" if self.dark_mode else "🌙 Dark Mode",
@@ -2095,6 +2103,35 @@ class PDFConverterApp:
         else:
             messagebox.showerror("File Not Found", f"Registration script not found:\n{reg_script}")
 
+    def open_sprite_anatomy_studio(self, target_path: Path | None = None):
+        """Launches the unified Sprite & Anatomy Studio in the sibling Sprites folder."""
+        candidates = [
+            SCRIPT_DIR.parent / "Sprites" / "sprite_anatomy_studio.py",
+            self.current_dir / "Sprites" / "sprite_anatomy_studio.py",
+            self.current_dir / "sprite_anatomy_studio.py",
+            Path(r"D:\Books\Sprites\sprite_anatomy_studio.py"),
+        ]
+        for cand in candidates:
+            if cand.is_file():
+                try:
+                    cmd = [sys.executable, str(cand), "--dark" if self.dark_mode else "--light"]
+                    if target_path is not None and Path(target_path).exists():
+                        cmd.extend(["--open", str(target_path)])
+                    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                    subprocess.Popen(cmd, cwd=str(cand.parent), creationflags=flags)
+                    if target_path is not None:
+                        self.log(f"🧩 Opened '{Path(target_path).name}' in Sprite & Anatomy Studio.")
+                    else:
+                        self.log(f"🧩 Launched Sprite & Anatomy Studio ({cand.parent}).")
+                    return
+                except Exception as err:
+                    messagebox.showerror("Launch Error", f"Failed to launch Sprite & Anatomy Studio:\n{err}")
+                    return
+        messagebox.showwarning(
+            "Studio Script Not Found",
+            "Could not locate 'sprite_anatomy_studio.py' in your Sprites folder."
+        )
+
     def open_selected_folder_in_editor(self):
         sel = self.folder_tree.selection()
         if not sel:
@@ -2364,6 +2401,10 @@ class PDFConverterApp:
             menu.add_separator()
             menu.add_command(label="📖 Open in Reader", command=self.open_selected_folder_in_reader)
             menu.add_command(label="✏️ Rearrange Pages & Cover", command=self.open_selected_folder_in_editor)
+            menu.add_command(
+                label="🧩 Open in Sprite & Anatomy Studio",
+                command=lambda p=Path(iid): self.open_sprite_anatomy_studio(p),
+            )
             menu.add_command(label="👾 Import Image(s) to Aseprite...", command=self.open_selected_folder_in_aseprite)
             menu.add_separator()
 
@@ -2398,6 +2439,10 @@ class PDFConverterApp:
             menu = tk.Menu(self.root, tearoff=0)
             menu.add_command(label="📖 Open in Reader", command=self.open_selected_pdf_in_reader)
             menu.add_command(label="✏️ Rearrange Pages & Cover", command=self.open_selected_pdf_in_editor)
+            menu.add_command(
+                label="🧩 Open in Sprite & Anatomy Studio",
+                command=lambda p=Path(iid): self.open_sprite_anatomy_studio(p),
+            )
             menu.add_command(label="👾 Import Page(s) to Aseprite (PNG)...", command=self.open_selected_pdf_in_aseprite)
             menu.add_command(label="🎨 Open Page 1 in Photoshop (PDF)", command=self.open_selected_pdf_in_photoshop)
             menu.add_separator()

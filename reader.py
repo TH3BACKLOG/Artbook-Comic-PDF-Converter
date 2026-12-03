@@ -12,6 +12,7 @@ Features:
    and Clip Studio Paint (PDF), plus OLE file drag-and-drop.
 """
 
+import contextlib
 import io
 import re
 import sys
@@ -78,7 +79,8 @@ class ComicReaderWindow(tk.Toplevel):
         self.spread_mode = "single"  # "single" or "double"
         self.spread_offset = "cover_alone"  # "cover_alone", "paired", or "cover_and_back"
         self.cover_alone_in_spread = True
-        self.reading_direction = "rtl"  # "rtl" (manga) or "ltr" (western)
+        self.reading_direction = "ltr"  # "ltr" (left-to-right default: lower page on left) or "rtl" (manga)
+        self._spread_groups_cache: Optional[Tuple[Tuple[int, str], List[List[int]]]] = None
         self.zoom_mode = "fit_window"  # "fit_window", "fit_width", "fit_height", "100%", "custom"
         self.zoom_factor = 1.0
         self.is_fullscreen = False
@@ -95,7 +97,11 @@ class ComicReaderWindow(tk.Toplevel):
         self._temp_cleanup_dir: Optional[tempfile.TemporaryDirectory] = None
 
         # Data sources & LRU caches for smooth navigation/zoom
-        self.pdf_doc: Optional["pdfium.PdfDocument"] = None
+        # Note: Disk PDFs use _disk_pdf_path via _borrow_pdf_doc() so the Reader never holds
+        # a persistent Windows file lock (Sumatra-style lock-free viewing & in-place editing).
+        self.pdf_doc: Optional["pdfium.PdfDocument"] = None  # In-memory archive PDFs only
+        self._disk_pdf_path: Optional[Path] = None
+        self._disk_pdf_sig: Optional[Tuple[int, int]] = None
         self.image_entries: List[Union[Path, bytes, Image.Image]] = []
         self.total_pages = 0
         self.page_labels: List[str] = []
@@ -268,7 +274,7 @@ class ComicReaderWindow(tk.Toplevel):
 
         self.btn_direction = tk.Button(
             right_box,
-            text="📖 RTL",
+            text="📖 LTR →",
             command=self.toggle_direction,
             font=("Segoe UI", 9),
             bg=self.btn_bg,
@@ -487,6 +493,7 @@ class ComicReaderWindow(tk.Toplevel):
         self.bind("<u>", lambda e: self.upscale_current_page())
         self.bind("<c>", lambda e: self.cycle_spread_offset())
         self.bind("<o>", lambda e: self.cycle_spread_offset())
+        self.bind("<FocusIn>", self._on_window_focus_in)
 
     def _on_canvas_configure(self, event):
         new_size = (event.width, event.height)
@@ -500,18 +507,78 @@ class ComicReaderWindow(tk.Toplevel):
                 pass
         self._resize_after_id = self.after(16, lambda: self.render_current_view(fast_preview=True))
 
+    @staticmethod
+    def _get_file_sig(path: Path) -> Optional[Tuple[int, int]]:
+        try:
+            st = path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except Exception:
+            return None
+
+    @contextlib.contextmanager
+    def _borrow_pdf_doc(self):
+        """Yields an open PdfDocument while ensuring disk handles are closed immediately."""
+        if self.pdf_doc is not None:
+            yield self.pdf_doc
+            return
+        if self._disk_pdf_path is not None and pdfium and self._disk_pdf_path.is_file():
+            doc = pdfium.PdfDocument(str(self._disk_pdf_path))
+            try:
+                yield doc
+            finally:
+                doc.close()
+            return
+        yield None
+
+    def _release_pdf_handles(self):
+        """Releases any open in-memory or disk PDF document handles."""
+        if self.pdf_doc is not None:
+            try:
+                self.pdf_doc.close()
+            except Exception:
+                pass
+            self.pdf_doc = None
+
+    def _on_window_focus_in(self, event):
+        """Auto-reloads disk PDF if it was modified externally while the Reader was open."""
+        if event.widget is not self or self._disk_pdf_path is None:
+            return
+        new_sig = self._get_file_sig(self._disk_pdf_path)
+        if new_sig is not None and self._disk_pdf_sig is not None and new_sig != self._disk_pdf_sig:
+            self._upscaled_cache.clear()
+            self._upscale_bypass.clear()
+            self._load_book()
+
     def _load_book(self):
         """Loads pages from PDF, Folder, or Comic/Archive file (CBZ, ZIP, 7Z, CBR, RAR)."""
+        self._release_pdf_handles()
+        self._disk_pdf_path = None
+        self._disk_pdf_sig = None
+        self.image_entries.clear()
+        self.page_labels.clear()
+        self.total_pages = 0
         self._raw_page_cache.clear()
         self._page_dims_cache.clear()
+        self._spread_groups_cache = None
         self._composed_key = None
         ext = self.book_source.suffix.lower()
 
         if self.book_source.is_file() and ext == ".pdf":
             if pdfium:
                 try:
-                    self.pdf_doc = pdfium.PdfDocument(str(self.book_source))
-                    self.total_pages = len(self.pdf_doc)
+                    doc = pdfium.PdfDocument(str(self.book_source))
+                    try:
+                        self.total_pages = len(doc)
+                        for i in range(self.total_pages):
+                            try:
+                                pw, ph = doc.get_page_size(i)
+                                self._page_dims_cache[i] = (int(pw * 2), int(ph * 2))
+                            except Exception:
+                                pass
+                    finally:
+                        doc.close()
+                    self._disk_pdf_path = self.book_source
+                    self._disk_pdf_sig = self._get_file_sig(self.book_source)
                     self.page_labels = [f"Page {i + 1}" for i in range(self.total_pages)]
                 except Exception as err:
                     messagebox.showerror("Error Opening PDF", str(err))
@@ -628,10 +695,16 @@ class ComicReaderWindow(tk.Toplevel):
             return self._page_dims_cache[page_idx]
 
         dims = None
-        if self.pdf_doc:
+        if self.pdf_doc is not None or self._disk_pdf_path is not None:
             try:
-                pw, ph = self.pdf_doc.get_page(page_idx).get_size()
-                dims = (int(pw * 2), int(ph * 2))
+                with self._borrow_pdf_doc() as doc:
+                    if doc is not None:
+                        page = doc.get_page(page_idx)
+                        try:
+                            pw, ph = page.get_size()
+                            dims = (int(pw * 2), int(ph * 2))
+                        finally:
+                            page.close()
             except Exception:
                 pass
         elif self.image_entries:
@@ -662,10 +735,18 @@ class ComicReaderWindow(tk.Toplevel):
             return self._raw_page_cache[page_idx]
 
         img: Optional[Image.Image] = None
-        if self.pdf_doc:
-            page = self.pdf_doc.get_page(page_idx)
-            bitmap = page.render(scale=2.0)
-            img = bitmap.to_pil()
+        if self.pdf_doc is not None or self._disk_pdf_path is not None:
+            with self._borrow_pdf_doc() as doc:
+                if doc is not None:
+                    page = doc.get_page(page_idx)
+                    try:
+                        bitmap = page.render(scale=2.0)
+                        try:
+                            img = bitmap.to_pil()
+                        finally:
+                            bitmap.close()
+                    finally:
+                        page.close()
         elif self.image_entries:
             entry = self.image_entries[page_idx]
             if isinstance(entry, bytes):
@@ -694,6 +775,50 @@ class ComicReaderWindow(tk.Toplevel):
             return self._upscaled_cache[page_idx]
         return self._get_raw_page_pil_image(page_idx)
 
+    def _is_wide_page(self, page_idx: int) -> bool:
+        dims = self._get_page_dimensions(page_idx)
+        return bool(dims and dims[0] > dims[1] * 1.15)
+
+    def _get_spread_groups(self) -> List[List[int]]:
+        """Builds non-overlapping spread groups across the book respecting cover offset and wide panoramas."""
+        cache_key = (self.total_pages, self.spread_offset)
+        if self._spread_groups_cache is not None and self._spread_groups_cache[0] == cache_key:
+            return self._spread_groups_cache[1]
+
+        N = self.total_pages
+        if N <= 0:
+            return []
+
+        groups: List[List[int]] = []
+        start_idx = 0
+        end_limit = N
+
+        if self.spread_offset in ("cover_alone", "cover_and_back"):
+            groups.append([0])
+            start_idx = 1
+
+        reserve_back = (self.spread_offset == "cover_and_back" and N > 1)
+        if reserve_back:
+            end_limit = N - 1
+
+        i = start_idx
+        while i < end_limit:
+            if self._is_wide_page(i):
+                groups.append([i])
+                i += 1
+            elif (i + 1 < end_limit) and not self._is_wide_page(i + 1):
+                groups.append([i, i + 1])
+                i += 2
+            else:
+                groups.append([i])
+                i += 1
+
+        if reserve_back:
+            groups.append([N - 1])
+
+        self._spread_groups_cache = (cache_key, groups)
+        return groups
+
     def get_pages_for_current_view(self) -> List[int]:
         """Calculates the exact list of page indices to display together in the active view."""
         if self.total_pages == 0:
@@ -702,41 +827,11 @@ class ComicReaderWindow(tk.Toplevel):
         if self.spread_mode != "double":
             return [self.current_page]
 
-        curr = self.current_page
-        N = self.total_pages
-
-        dims_curr = self._get_page_dimensions(curr)
-        if dims_curr and dims_curr[0] > dims_curr[1] * 1.15:
-            return [curr]
-
-        if self.spread_offset == "cover_alone":
-            if curr == 0:
-                return [0]
-            p1 = curr if (curr % 2 == 1) else (curr - 1)
-            p2 = p1 + 1 if (p1 + 1 < N) else None
-        elif self.spread_offset == "paired":
-            p1 = curr if (curr % 2 == 0) else (curr - 1)
-            p2 = p1 + 1 if (p1 + 1 < N) else None
-        elif self.spread_offset == "cover_and_back":
-            if curr == 0:
-                return [0]
-            if curr == N - 1:
-                return [N - 1]
-            p1 = curr if (curr % 2 == 1) else (curr - 1)
-            p2 = p1 + 1
-            if p2 >= N - 1:
-                p2 = None
-        else:
-            p1 = curr
-            p2 = curr + 1 if (curr + 1 < N) else None
-
-        if p2 is not None:
-            dims2 = self._get_page_dimensions(p2)
-            if dims2 and dims2[0] > dims2[1] * 1.15:
-                return [p1]
-            return [p1, p2]
-
-        return [p1]
+        curr = max(0, min(self.current_page, self.total_pages - 1))
+        for grp in self._get_spread_groups():
+            if curr in grp:
+                return list(grp)
+        return [curr]
 
     def _update_upscale_button_state(self, pages_to_show: List[int]):
         all_upscaled = bool(pages_to_show) and all(
@@ -851,7 +946,10 @@ class ComicReaderWindow(tk.Toplevel):
 
         self.ent_page.delete(0, tk.END)
         if len(pages_to_show) == 2:
-            self.ent_page.insert(0, f"{pages_to_show[0] + 1}-{pages_to_show[1] + 1}")
+            if self.reading_direction == "rtl":
+                self.ent_page.insert(0, f"{pages_to_show[1] + 1}←{pages_to_show[0] + 1}")
+            else:
+                self.ent_page.insert(0, f"{pages_to_show[0] + 1}-{pages_to_show[1] + 1}")
         else:
             self.ent_page.insert(0, str(pages_to_show[0] + 1))
         self.slider_var.set(pages_to_show[0] + 1)
@@ -898,9 +996,12 @@ class ComicReaderWindow(tk.Toplevel):
 
     def _jump_to_page_input(self):
         try:
-            val_str = self.ent_page.get().strip().split("-")[0]
-            val = int(val_str)
-            self.jump_to_page(val - 1)
+            raw = self.ent_page.get().strip().replace("←", "-")
+            parts = [int(tok.strip()) for tok in raw.split("-") if tok.strip().isdigit()]
+            if parts:
+                self.jump_to_page(min(parts) - 1)
+            else:
+                self.render_current_view()
         except Exception:
             self.render_current_view()
 
@@ -1045,10 +1146,12 @@ class ComicReaderWindow(tk.Toplevel):
     def toggle_direction(self):
         if self.reading_direction == "rtl":
             self.reading_direction = "ltr"
-            self.btn_direction.config(text="📖 LTR")
+            self.btn_direction.config(text="📖 LTR →")
+            self.lbl_footer.config(text="Reading Direction: Left-to-Right (Lower page on Left, Higher page on Right).")
         else:
             self.reading_direction = "rtl"
-            self.btn_direction.config(text="📖 RTL")
+            self.btn_direction.config(text="📖 RTL ←")
+            self.lbl_footer.config(text="Reading Direction: Manga Right-to-Left (Lower page on Right, Higher page on Left).")
         self.render_current_view()
 
     def cycle_zoom_mode(self):
@@ -1292,12 +1395,14 @@ class ComicReaderWindow(tk.Toplevel):
             return
 
         text = ""
-        if self.pdf_doc:
-            text = tts_helper.extract_text_from_pdf_page(self.pdf_doc, self.current_page)
-            if self.spread_mode == "double" and self.current_page + 1 < self.total_pages:
-                text2 = tts_helper.extract_text_from_pdf_page(self.pdf_doc, self.current_page + 1)
-                if text2:
-                    text = f"{text}. {text2}"
+        if self.pdf_doc is not None or self._disk_pdf_path is not None:
+            with self._borrow_pdf_doc() as doc:
+                if doc is not None:
+                    text = tts_helper.extract_text_from_pdf_page(doc, self.current_page)
+                    if self.spread_mode == "double" and self.current_page + 1 < self.total_pages:
+                        text2 = tts_helper.extract_text_from_pdf_page(doc, self.current_page + 1)
+                        if text2:
+                            text = f"{text}. {text2}"
 
         if not text.strip():
             try:
@@ -1366,7 +1471,7 @@ class ComicReaderWindow(tk.Toplevel):
                 p_idx + 1,
                 self.book_source.stem,
             )
-        if self.pdf_doc and self.book_source.suffix.lower() == ".pdf" and self.book_source.is_file():
+        if (self.pdf_doc is not None or self._disk_pdf_path is not None) and self.book_source.suffix.lower() == ".pdf" and self.book_source.is_file():
             return dnd_helper.export_page_as_single_pdf(
                 (self.book_source, p_idx),
                 p_idx + 1,
@@ -1386,7 +1491,7 @@ class ComicReaderWindow(tk.Toplevel):
                     page_number=p_idx + 1,
                     book_title=self.book_source.stem,
                 )
-            elif self.pdf_doc and self.book_source.suffix.lower() == ".pdf" and self.book_source.is_file():
+            elif (self.pdf_doc is not None or self._disk_pdf_path is not None) and self.book_source.suffix.lower() == ".pdf" and self.book_source.is_file():
                 png_p = dnd_helper.export_page_as_png(
                     (self.book_source, p_idx),
                     page_number=p_idx + 1,
@@ -1470,21 +1575,28 @@ class ComicReaderWindow(tk.Toplevel):
 
     def open_book_editor(self):
         if BookEditorWindow:
+            def _on_before_save(_target_path):
+                self._release_pdf_handles()
+
             def _on_save(new_target_path):
-                if self.pdf_doc:
-                    try:
-                        self.pdf_doc.close()
-                    except Exception:
-                        pass
-                    self.pdf_doc = None
-                self.book_source = new_target_path
+                self._release_pdf_handles()
+                self._upscaled_cache.clear()
+                self._upscale_bypass.clear()
+                self.book_source = Path(new_target_path)
+                self.title(f"Artbook & Comic Reader - {self.book_source.name}")
+                self.lbl_title.config(
+                    text=self.book_source.name[:28] + ("…" if len(self.book_source.name) > 28 else "")
+                )
                 self._load_book()
+                if self.show_sidebar:
+                    self._populate_sidebar_thumbnails()
 
             editor = BookEditorWindow(
                 self,
                 self.book_source,
                 dark_mode=self.dark_mode,
                 on_save_callback=_on_save,
+                on_before_save_callback=_on_before_save,
             )
             editor.focus_set()
 
