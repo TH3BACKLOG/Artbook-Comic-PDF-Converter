@@ -48,6 +48,10 @@ Includes a **built-in Sumatra-style Comic & Artbook Reader**, **Visual Page Rear
   - Direct PDF-to-PDF translation without manual extraction (`<Book_Title> [English Translated].pdf`) and/or Markdown/Text companion guides.
   - Supports EasyOCR, Tesseract, free Google Translate, and offline Vision AI via [Ollama](https://ollama.com) (`llama3.2-vision`).
 
+- **🕹️ Capcom `.ARC` / `.TEX` Gallery & Artwork Ripper (`capcom_arc_extractor.py` & `capcom_extractor.bat`)**:
+  - Pure-Python, read-only museum artwork extractor for **Capcom Fighting Collection 1 & 2**, **Marvel vs. Capcom Fighting Collection**, and **Ultimate Marvel vs. Capcom 3** — no external `ARCtool` or `.bat` scripts required.
+  - Auto-detects installed Steam collections, maps `g00`–`g10` archives to exact game titles, previews full-color 4K `BM_HQ` (`BC7`/`BC3` YCbCr) scans live, and rips directly to lossless `.png` folders and/or 300 DPI `.pdf` artbooks.
+
 ---
 
 ## 🚀 Quick Start
@@ -97,6 +101,8 @@ python folder_to_pdf.py "path/to/my_book.pdf" --high-res
 ├── dnd_helper.py                 # 64-bit Windows Drag & Drop + Aseprite / Photoshop / Clip Studio Integration
 ├── tts_helper.py                 # Offline Text-to-Speech Narration Engine
 ├── upscale_helper.py             # Smooth Anti-Ringing Page Upscaler (OpenCV CIE-LAB, Tiled ONNX & Real-ESRGAN)
+├── capcom_arc_extractor.py       # Pure-Python Capcom .ARC/.TEX Museum & Gallery Ripper (CFC 1 & 2, MvC, UMvC3)
+├── capcom_extractor.bat          # Standalone launcher for Capcom .ARC Gallery Ripper
 ├── start.bat                     # Interactive GUI launcher with diagnostics logging
 ├── convert_folders_to_pdf.bat    # Drag-and-drop quick folder converter
 ├── register_windows_reader.bat   # Windows Explorer context menu & file association setup

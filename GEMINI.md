@@ -148,6 +148,11 @@
 - Outbound Windows OLE `DoDragDrop` (`CF_HDROP`) for dragging pages directly into external editors.
 - Auto-detection and direct launch for **Aseprite** (`find_aseprite_path`, `export_page_as_png`, `open_images_in_aseprite`), **Adobe Photoshop**, and **Clip Studio Paint** (`export_page_as_single_pdf`).
 
+### `capcom_arc_extractor.py` & `capcom_extractor.bat` (Capcom `.ARC` / `.TEX` Museum & Gallery Ripper)
+- Pure-Python, strictly read-only extractor and live viewer for Capcom MT Framework `.arc` containers (`ARC\x00` v7+ zlib streams) and `.tex` textures (`TEX\x00` v154–v163+: `BC7` & `BC3` Full-Range BT.601 YCbCr `BM_HQ`, `BC7` RGBA, `BC3`/`DXT5`, `BC2`/`DXT3`, `BC1`/`DXT1`, `BC4`, and `RGBA8`/`BGRA8`), requiring zero external `.bat` or `ARCtool` binaries.
+- Auto-discovers installed Steam Capcom titles across all drives (`Capcom Fighting Collection`, `Capcom Fighting Collection 2`, `Marvel vs. Capcom Fighting Collection`, `Ultimate Marvel vs. Capcom 3`, etc.) and maps `g00`–`g10` folders to human-readable game titles.
+- Integrated into `gui.py` via the top-bar `🕹️ Capcom .ARC Gallery Ripper` button and main-window `.arc` drag-and-drop, with live full-color artwork preview, Aseprite/Sprite Studio handoff, and 1-click export to lossless PNG folders and/or 300 DPI Artbook PDFs.
+
 ### `logs/` (Diagnostics)
 - `startup.log`: Timestamped launches from `start.bat`.
 - `activity.log`: Application events from GUI sessions.
@@ -192,3 +197,4 @@
 24. **Lock-Free PDF Viewing & Hardened Atomic Saving (`reader.py`, `book_editor.py`)**: On-demand `pypdfium2` handle borrowing (`_borrow_pdf_doc`) with `<FocusIn>` external-modification auto-reload in `reader.py`, paired with Read-Only clearing, transient lock retries, Retry/Save-As lock recovery, and post-save page re-indexing in `book_editor.py`.
 25. **Multi-Page Drag Reordering, Cursor Auto-Scroll & Back Cover (`book_editor.py`)**: Added `[🔚 BACK COVER]` badge & `🔚 Set as Back Cover` action, marquee box selection, multi-page drag-and-drop & `◀ Left`/`▶ Right` block movement, and smooth viewport edge auto-scrolling while dragging.
 26. **Unified Sprite & Anatomy Studio Integration (`gui.py` + `D:\Books\Sprites\sprite_anatomy_studio.py`)**: Integrated 1-click toolbar & context-menu launch into the companion 3-tab Sprite & Anatomy Studio (Anatomy/Sprite Photo Splitter with border-flood BG removal & grid slicing, Sprite Sheet `.PNG`/`.JSON` + 300 DPI PDF Builder, and Weapons Fighter / 3D Loomis Head Generators).
+27. **Capcom `.ARC` / `.TEX` Gallery & Artwork Ripper (`capcom_arc_extractor.py`, `capcom_extractor.bat`, `gui.py`)**: Pure-Python MT Framework `.arc` + `.tex` (`BC7`/`BC3` BT.601 YCbCr `BM_HQ`, `BC7`, `BC1`–`BC4`, `RGBA8`) gallery browser, live previewer, and 1-click PNG + 300 DPI Artbook PDF exporter with automatic Steam discovery for *Capcom Fighting Collection 1 & 2*, *Marvel vs. Capcom Fighting Collection*, and *Ultimate Marvel vs. Capcom 3*.

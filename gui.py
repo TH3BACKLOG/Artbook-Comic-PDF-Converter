@@ -186,6 +186,7 @@ def install_exception_hooks():
 import folder_to_pdf
 import translator
 import dnd_helper
+import capcom_arc_extractor
 
 
 class PDFConverterApp:
@@ -206,6 +207,7 @@ class PDFConverterApp:
         self.folder_items_data = []
         self.pdf_items_data = []
         self.active_dupe_window = None
+        self.active_capcom_window = None
 
         # Load persistent settings
         self.settings = self._load_settings()
@@ -450,9 +452,11 @@ class PDFConverterApp:
             if hasattr(self, "theme_btn"):
                 self.theme_btn.configure(text="🌙 Dark Mode")
 
-        # Synchronize active Duplicate Manager modal if open
+        # Synchronize active Duplicate Manager / Capcom Ripper modals if open
         if self.active_dupe_window and hasattr(self.active_dupe_window, "top") and self.active_dupe_window.top.winfo_exists():
             self.active_dupe_window.apply_theme(dark)
+        if self.active_capcom_window and hasattr(self.active_capcom_window, "top") and self.active_capcom_window.top.winfo_exists():
+            self.active_capcom_window.apply_theme(dark)
 
     def toggle_theme(self):
         """Switches between Dark Mode and Light Mode with immediate UI update and persistence."""
@@ -467,35 +471,49 @@ class PDFConverterApp:
         main_frame.pack(fill=tk.BOTH, expand=True)
 
         # ==========================================
-        # 1. TOP BAR: Directory Selector, Scan, Duplicates & Theme
+        # 1. TOP BAR: Directory Selector, Scan, Tools & Theme
         # ==========================================
-        top_frame = ttk.LabelFrame(main_frame, text=" Workspace Directory ", padding="10")
+        top_frame = ttk.LabelFrame(main_frame, text=" Workspace Directory & Companion Tools ", padding="10")
         top_frame.pack(fill=tk.X, pady=(0, 10))
 
-        ttk.Label(top_frame, text="Folder:").pack(side=tk.LEFT, padx=(0, 5))
-        self.dir_entry = ttk.Entry(top_frame)
+        top_row1 = ttk.Frame(top_frame)
+        top_row1.pack(fill=tk.X, pady=(0, 6))
+
+        ttk.Label(top_row1, text="Folder:").pack(side=tk.LEFT, padx=(0, 5))
+        self.dir_entry = ttk.Entry(top_row1)
         self.dir_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
         self.dir_entry.insert(0, str(self.current_dir))
 
-        browse_btn = ttk.Button(top_frame, text="Browse...", command=self.browse_directory)
+        browse_btn = ttk.Button(top_row1, text="Browse...", command=self.browse_directory)
         browse_btn.pack(side=tk.LEFT, padx=3)
 
-        scan_btn = ttk.Button(top_frame, text="🔍 Scan for Books & PDFs", style="Action.TButton", command=self.scan_books)
+        scan_btn = ttk.Button(top_row1, text="🔍 Scan for Books & PDFs", style="Action.TButton", command=self.scan_books)
         scan_btn.pack(side=tk.LEFT, padx=(5, 0))
 
-        dupe_btn = ttk.Button(top_frame, text="🧹 Find & Delete Duplicates...", style="Action.TButton", command=self.open_duplicate_manager)
-        dupe_btn.pack(side=tk.LEFT, padx=(6, 0))
+        top_row2 = ttk.Frame(top_frame)
+        top_row2.pack(fill=tk.X)
+
+        dupe_btn = ttk.Button(top_row2, text="🧹 Find & Delete Duplicates...", style="Action.TButton", command=self.open_duplicate_manager)
+        dupe_btn.pack(side=tk.LEFT, padx=(0, 6))
 
         studio_btn = ttk.Button(
-            top_frame,
+            top_row2,
             text="🧩 Sprite & Anatomy Studio",
             style="Action.TButton",
             command=self.open_sprite_anatomy_studio
         )
-        studio_btn.pack(side=tk.LEFT, padx=(6, 0))
+        studio_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        capcom_btn = ttk.Button(
+            top_row2,
+            text="🕹️ Capcom .ARC Gallery Ripper",
+            style="Primary.TButton",
+            command=self.open_capcom_extractor
+        )
+        capcom_btn.pack(side=tk.LEFT, padx=(0, 6))
 
         self.theme_btn = ttk.Button(
-            top_frame,
+            top_row2,
             text="☀️ Light Mode" if self.dark_mode else "🌙 Dark Mode",
             style="Action.TButton",
             command=self.toggle_theme
@@ -503,7 +521,7 @@ class PDFConverterApp:
         self.theme_btn.pack(side=tk.RIGHT, padx=(6, 0))
 
         reg_reader_btn = ttk.Button(
-            top_frame,
+            top_row2,
             text="📖 Windows Reader Setup",
             style="Action.TButton",
             command=self.register_windows_reader
@@ -2462,9 +2480,12 @@ class PDFConverterApp:
     def _on_main_window_files_dropped(self, file_paths: list[str]):
         """Handles files dropped from Windows File Explorer onto the main GUI."""
         added_pdfs = []
+        dropped_arcs = []
         for p_str in file_paths:
             p = Path(p_str)
-            if p.is_file() and p.suffix.lower() == ".pdf":
+            if p.is_file() and p.suffix.lower() == ".arc":
+                dropped_arcs.append(p)
+            elif p.is_file() and p.suffix.lower() == ".pdf":
                 if not any(item["iid"] == str(p) for item in self.pdf_items_data):
                     page_cnt = translator.get_pdf_page_count(p) if hasattr(translator, "get_pdf_page_count") else "PDF"
                     try:
@@ -2482,12 +2503,19 @@ class PDFConverterApp:
                     self.pdf_items_data.append(item_dict)
                     added_pdfs.append(p)
             elif p.is_dir():
+                if (p / "nativeDX11x64" / "arc" / "pc").exists() or any(p.glob("*.arc")):
+                    self.open_capcom_extractor(initial_paths=[p])
+                    return
                 self.current_dir = p
                 self.dir_entry.delete(0, tk.END)
                 self.dir_entry.insert(0, str(self.current_dir))
                 self._save_settings()
                 self.scan_books()
                 return
+
+        if dropped_arcs:
+            self.open_capcom_extractor(initial_paths=dropped_arcs)
+            self.log(f"🕹️ Opened {len(dropped_arcs)} Capcom .ARC file(s) in Gallery Ripper.")
 
         if added_pdfs:
             pdf_dirs = set(d["dir"] for d in self.pdf_items_data)
@@ -2506,6 +2534,15 @@ class PDFConverterApp:
             self.active_dupe_window.top.focus_force()
             return
         self.active_dupe_window = DuplicateManagerWindow(self, self.current_dir)
+
+    def open_capcom_extractor(self, initial_paths: list[Path] | None = None):
+        if self.active_capcom_window and hasattr(self.active_capcom_window, "top") and self.active_capcom_window.top.winfo_exists():
+            self.active_capcom_window.top.lift()
+            self.active_capcom_window.top.focus_force()
+            if initial_paths:
+                self.active_capcom_window._load_dropped_or_custom_paths(initial_paths)
+            return
+        self.active_capcom_window = capcom_arc_extractor.CapcomArcExtractorWindow(self, initial_paths=initial_paths)
 
 
 class DuplicateManagerWindow:
