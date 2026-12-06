@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title Capcom .ARC Gallery and Artwork Ripper
+title Game Gallery and Asset Ripper
 
 cd /d "%~dp0"
 if not exist "%~dp0logs" mkdir "%~dp0logs"
@@ -50,6 +50,6 @@ set "ERR_CODE=%ERRORLEVEL%"
 if "%ERR_CODE%"=="0" exit /b 0
 
 echo.
-echo [!] Capcom .ARC Ripper exited with code %ERR_CODE%.
+echo [!] Game Gallery Ripper exited with code %ERR_CODE%.
 pause
 exit /b %ERR_CODE%

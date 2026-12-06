@@ -506,7 +506,7 @@ class PDFConverterApp:
 
         capcom_btn = ttk.Button(
             top_row2,
-            text="🕹️ Capcom .ARC Gallery Ripper",
+            text="🕹️ Game Gallery & Asset Ripper",
             style="Primary.TButton",
             command=self.open_capcom_extractor
         )
@@ -2481,9 +2481,13 @@ class PDFConverterApp:
         """Handles files dropped from Windows File Explorer onto the main GUI."""
         added_pdfs = []
         dropped_arcs = []
+        ripper_file_exts = {
+            ".arc", ".tex", ".mbundle", ".bundle", ".unity3d", ".assets",
+            ".dds", ".ktx", ".emb", ".emz", ".pck", ".pak", ".pac", ".pie", ".wad",
+        }
         for p_str in file_paths:
             p = Path(p_str)
-            if p.is_file() and p.suffix.lower() == ".arc":
+            if p.is_file() and p.suffix.lower() in ripper_file_exts:
                 dropped_arcs.append(p)
             elif p.is_file() and p.suffix.lower() == ".pdf":
                 if not any(item["iid"] == str(p) for item in self.pdf_items_data):
@@ -2503,7 +2507,7 @@ class PDFConverterApp:
                     self.pdf_items_data.append(item_dict)
                     added_pdfs.append(p)
             elif p.is_dir():
-                if (p / "nativeDX11x64" / "arc" / "pc").exists() or any(p.glob("*.arc")):
+                if capcom_arc_extractor.is_supported_game_path(p):
                     self.open_capcom_extractor(initial_paths=[p])
                     return
                 self.current_dir = p
@@ -2515,7 +2519,7 @@ class PDFConverterApp:
 
         if dropped_arcs:
             self.open_capcom_extractor(initial_paths=dropped_arcs)
-            self.log(f"🕹️ Opened {len(dropped_arcs)} Capcom .ARC file(s) in Gallery Ripper.")
+            self.log(f"🕹️ Opened {len(dropped_arcs)} game archive/texture file(s) in Game Gallery Ripper.")
 
         if added_pdfs:
             pdf_dirs = set(d["dir"] for d in self.pdf_items_data)

@@ -48,9 +48,13 @@ Includes a **built-in Sumatra-style Comic & Artbook Reader**, **Visual Page Rear
   - Direct PDF-to-PDF translation without manual extraction (`<Book_Title> [English Translated].pdf`) and/or Markdown/Text companion guides.
   - Supports EasyOCR, Tesseract, free Google Translate, and offline Vision AI via [Ollama](https://ollama.com) (`llama3.2-vision`).
 
-- **🕹️ Capcom `.ARC` / `.TEX` Gallery & Artwork Ripper (`capcom_arc_extractor.py` & `capcom_extractor.bat`)**:
-  - Pure-Python, read-only museum artwork extractor for **Capcom Fighting Collection 1 & 2**, **Marvel vs. Capcom Fighting Collection**, and **Ultimate Marvel vs. Capcom 3** — no external `ARCtool` or `.bat` scripts required.
-  - Auto-detects installed Steam collections, maps `g00`–`g10` archives to exact game titles, previews full-color 4K `BM_HQ` (`BC7`/`BC3` YCbCr) scans live, and rips directly to lossless `.png` folders and/or 300 DPI `.pdf` artbooks.
+- **🕹️ Universal Game Gallery, Sprite & Archive Ripper (`capcom_arc_extractor.py` & `capcom_extractor.bat`)**:
+  - Pure-Python, strictly read-only game artbook, museum gallery, and sprite sheet extractor across multiple game engines — no external CLI tools required:
+    - **Capcom `.ARC` / `.TEX`** (*Capcom Fighting Collection 1 & 2*, *Marvel vs. Capcom Fighting Collection*, *Ultimate Marvel vs. Capcom 3*)
+    - **Digital Eclipse `.MBUNDLE` / `bplist00`** (*Street Fighter 30th Anniversary Collection* — 1,596 Museum, Pitch, Making-Of, Portrait & Sprite Viewer scans)
+    - **DirectX `DX10` `.DDS` & Unity `UnityFS` `.BUNDLE` / `.ASSETS`** (*SHINOBI: Art of Vengeance* `7016×2480` Digital Artbook spreads + character/boss atlases, *NINJA GAIDEN: Ragebound* Hayabusa/Kumori/Boss sprites & cutscenes)
+    - **Dimps `#EMB` / `#EMZ`** (*Super Street Fighter IV: Arcade Edition*), **Godot `.PCK`**, `.ZIP`/`.APK`, and **Universal Embedded `PNG`/`DDS`/`WEBP` Signature Carving** on custom `.pak`/`.pac`/`.pie`/`.wad`/`.bin` containers.
+  - Auto-detects installed Steam games, previews full-color 4K–7K scans & transparent sprites live, sends previews to **👾 Aseprite** or **🧩 Sprite & Anatomy Studio**, and exports directly to lossless `.png` folders and/or 300 DPI `.pdf` artbooks.
 
 ---
 
@@ -101,8 +105,8 @@ python folder_to_pdf.py "path/to/my_book.pdf" --high-res
 ├── dnd_helper.py                 # 64-bit Windows Drag & Drop + Aseprite / Photoshop / Clip Studio Integration
 ├── tts_helper.py                 # Offline Text-to-Speech Narration Engine
 ├── upscale_helper.py             # Smooth Anti-Ringing Page Upscaler (OpenCV CIE-LAB, Tiled ONNX & Real-ESRGAN)
-├── capcom_arc_extractor.py       # Pure-Python Capcom .ARC/.TEX Museum & Gallery Ripper (CFC 1 & 2, MvC, UMvC3)
-├── capcom_extractor.bat          # Standalone launcher for Capcom .ARC Gallery Ripper
+├── capcom_arc_extractor.py       # Universal Game Gallery, Sprite & Archive Ripper (.ARC, .MBUNDLE, Unity .BUNDLE, .DDS, #EMB, .PCK)
+├── capcom_extractor.bat          # Standalone launcher for Game Gallery & Asset Ripper
 ├── start.bat                     # Interactive GUI launcher with diagnostics logging
 ├── convert_folders_to_pdf.bat    # Drag-and-drop quick folder converter
 ├── register_windows_reader.bat   # Windows Explorer context menu & file association setup

@@ -148,10 +148,14 @@
 - Outbound Windows OLE `DoDragDrop` (`CF_HDROP`) for dragging pages directly into external editors.
 - Auto-detection and direct launch for **Aseprite** (`find_aseprite_path`, `export_page_as_png`, `open_images_in_aseprite`), **Adobe Photoshop**, and **Clip Studio Paint** (`export_page_as_single_pdf`).
 
-### `capcom_arc_extractor.py` & `capcom_extractor.bat` (Capcom `.ARC` / `.TEX` Museum & Gallery Ripper)
-- Pure-Python, strictly read-only extractor and live viewer for Capcom MT Framework `.arc` containers (`ARC\x00` v7+ zlib streams) and `.tex` textures (`TEX\x00` v154–v163+: `BC7` & `BC3` Full-Range BT.601 YCbCr `BM_HQ`, `BC7` RGBA, `BC3`/`DXT5`, `BC2`/`DXT3`, `BC1`/`DXT1`, `BC4`, and `RGBA8`/`BGRA8`), requiring zero external `.bat` or `ARCtool` binaries.
-- Auto-discovers installed Steam Capcom titles across all drives (`Capcom Fighting Collection`, `Capcom Fighting Collection 2`, `Marvel vs. Capcom Fighting Collection`, `Ultimate Marvel vs. Capcom 3`, etc.) and maps `g00`–`g10` folders to human-readable game titles.
-- Integrated into `gui.py` via the top-bar `🕹️ Capcom .ARC Gallery Ripper` button and main-window `.arc` drag-and-drop, with live full-color artwork preview, Aseprite/Sprite Studio handoff, and 1-click export to lossless PNG folders and/or 300 DPI Artbook PDFs.
+### `capcom_arc_extractor.py` & `capcom_extractor.bat` (Universal Game Gallery, Sprite & Archive Ripper)
+- Pure-Python, strictly read-only multi-engine game artwork, digital artbook, and sprite extractor + live viewer requiring zero external CLI/modding binaries:
+  - **Capcom MT Framework (`.arc` / `.tex`)**: `ARC\x00` v7+ zlib streams and `TEX\x00` v154–v163+ (`BC7` & `BC3` Full-Range BT.601 YCbCr `BM_HQ`, `BC7` RGBA, `BC1`–`BC4`, `RGBA8`/`BGRA8`), mapping `g00`–`g10` museum galleries to human-readable game titles (*Capcom Fighting Collection 1 & 2*, *Marvel vs. Capcom Fighting Collection*, *Ultimate Marvel vs. Capcom 3*).
+  - **Digital Eclipse (`.mbundle` / custom `bplist00`)**: Streaming offset-table parser supporting both Apple 32-byte and Digital Eclipse 26-byte `bplist00` trailers without loading multi-GB bundles into RAM; links `Timeline.plist`, `Gallery.plist`, and `Localization-en.strings` (*Street Fighter 30th Anniversary Collection* — 1,596 Museum, Pitch, Making-Of, Portrait & Sprite Viewer scans).
+  - **DirectX `.dds` / `.ktx` / `.tga` & Hybrid DLC Artbooks**: Decodes legacy and `DX10` `BC1`–`BC7` textures (*SHINOBI: Art of Vengeance* `7016×2480` Digital Artbook spreads).
+  - **Unity Engine (`.bundle` / `.unity3d` `UnityFS` v6–v8 LZ4/LZMA & `.assets` + `.resS`)**: Fast `<0.25s` header discovery + LRU-cached `SerializedFile` `Texture2D` decoding (`RGBA32`, `RGB24`, `ARGB32`, `BGRA32`, `RGB565`, `RGBA4444`, `RGBAHalf`, `DXT1`/`BC1`, `DXT5`/`BC3`, `BC4`, `BC5`, `BC7`) with automatic bottom-up row flip (*NINJA GAIDEN: Ragebound*, *SHINOBI: Art of Vengeance*, etc.).
+  - **Dimps `#EMB` / `#EMZ`, Godot `.pck` (`GDPC`), `.zip`/`.apk`, and Universal Signature Carver** (`PNG`, `DDS`, `WEBP` carving on unknown `.pak`/`.pac`/`.pie`/`.wad`/`.bin` containers).
+- Integrated into `gui.py` via the top-bar `🕹️ Game Gallery & Asset Ripper` button and main-window drag-and-drop, with live artwork preview, Aseprite/Sprite Studio handoff, and 1-click export to lossless PNG folders and/or 300 DPI Artbook PDFs.
 
 ### `logs/` (Diagnostics)
 - `startup.log`: Timestamped launches from `start.bat`.
@@ -167,6 +171,7 @@
 4. **Windows File Locks**: Always wrap opened PIL `Image` and `pypdfium2` objects in explicit `try...finally` blocks to guarantee handles are closed before temporary directory disposal or atomic `os.replace`.
 5. **Logging**: All tool operations, startup diagnostics, and errors are logged under `0. Artbook-Comic-PDF-Converter\logs\`. Install global exception hooks inside `gui.main()`, never at module import time.
 6. **Repository Cleanliness**: The parent `0. Books` directory is a media library. Only `0. Artbook-Comic-PDF-Converter` is tracked in git. Never commit binary `.pdf`, image folders, `settings.json`, or `.log` files to the repository.
+7. **Mandatory Memory Update, Commit & Push**: Any time the project is updated (code, scripts, bug fixes, or documentation), you MUST update project memory (`AGENTS.md` and `GEMINI.md`, plus `README.md` for user-facing changes) and always `git commit` and `git push` the changes to `origin/main` before finishing.
 
 ---
 
@@ -197,4 +202,4 @@
 24. **Lock-Free PDF Viewing & Hardened Atomic Saving (`reader.py`, `book_editor.py`)**: On-demand `pypdfium2` handle borrowing (`_borrow_pdf_doc`) with `<FocusIn>` external-modification auto-reload in `reader.py`, paired with Read-Only clearing, transient lock retries, Retry/Save-As lock recovery, and post-save page re-indexing in `book_editor.py`.
 25. **Multi-Page Drag Reordering, Cursor Auto-Scroll & Back Cover (`book_editor.py`)**: Added `[🔚 BACK COVER]` badge & `🔚 Set as Back Cover` action, marquee box selection, multi-page drag-and-drop & `◀ Left`/`▶ Right` block movement, and smooth viewport edge auto-scrolling while dragging.
 26. **Unified Sprite & Anatomy Studio Integration (`gui.py` + `D:\Books\Sprites\sprite_anatomy_studio.py`)**: Integrated 1-click toolbar & context-menu launch into the companion 3-tab Sprite & Anatomy Studio (Anatomy/Sprite Photo Splitter with border-flood BG removal & grid slicing, Sprite Sheet `.PNG`/`.JSON` + 300 DPI PDF Builder, and Weapons Fighter / 3D Loomis Head Generators).
-27. **Capcom `.ARC` / `.TEX` Gallery & Artwork Ripper (`capcom_arc_extractor.py`, `capcom_extractor.bat`, `gui.py`)**: Pure-Python MT Framework `.arc` + `.tex` (`BC7`/`BC3` BT.601 YCbCr `BM_HQ`, `BC7`, `BC1`–`BC4`, `RGBA8`) gallery browser, live previewer, and 1-click PNG + 300 DPI Artbook PDF exporter with automatic Steam discovery for *Capcom Fighting Collection 1 & 2*, *Marvel vs. Capcom Fighting Collection*, and *Ultimate Marvel vs. Capcom 3*.
+27. **Universal Game Gallery, Sprite & Archive Ripper (`capcom_arc_extractor.py`, `capcom_extractor.bat`, `gui.py`)**: Pure-Python, read-only multi-format game extractor & live previewer supporting Capcom `.arc`/`.tex` (*CFC 1 & 2*, *MvC*, *UMvC3*), Digital Eclipse `.mbundle`/`bplist00` (*Street Fighter 30th Anniversary Collection*), DirectX `DX10` `.dds` (*SHINOBI: Art of Vengeance* 7016×2480 Digital Artbook), Unity `UnityFS` `.bundle`/`.assets` (*NINJA GAIDEN: Ragebound*, *SHINOBI*), Dimps `#EMB`/`#EMZ` (*SSFIV: AE*), Godot `.pck`, and universal embedded `PNG`/`DDS`/`WEBP` signature carving with 1-click PNG + 300 DPI Artbook PDF export.
