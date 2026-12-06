@@ -141,23 +141,23 @@ class PageItem:
         return img
 
 
-class BookEditorWindow(tk.Toplevel):
-    """Visual Page Rearranger & Book Editor dialog."""
+class _BookEditorBase:
+    """Shared implementation for standalone BookEditorWindow and embedded BookEditorPanel."""
 
     THUMB_WIDTH = 135
     THUMB_HEIGHT = 180
     CARD_PAD_X = 14
     CARD_PAD_Y = 18
+    _is_embedded_panel = False
 
-    def __init__(
+    def _init_editor(
         self,
-        parent: tk.Tk,
+        parent: tk.Misc,
         book_source: Union[str, Path],
         dark_mode: bool = True,
         on_save_callback: Optional[callable] = None,
         on_before_save_callback: Optional[callable] = None,
     ):
-        super().__init__(parent)
         self.parent = parent
         self.book_source = Path(book_source)
         self.dark_mode = dark_mode
@@ -186,16 +186,18 @@ class BookEditorWindow(tk.Toplevel):
 
         self.card_bounds: List[Tuple[int, int, int, int]] = []
 
-        self.title(f"Visual Page Rearranger & Cover Editor - {self.book_source.name}")
-        self.geometry("1160x760")
-        self.minsize(880, 550)
+        if not self._is_embedded_panel:
+            self.title(f"Visual Page Rearranger & Cover Editor - {self.book_source.name}")
+            self.geometry("1160x760")
+            self.minsize(880, 550)
 
         self._setup_theme()
         self._build_ui()
         self._load_book()
 
-        dnd_helper.register_drop_target(self, self.on_files_dropped)
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        if not self._is_embedded_panel:
+            dnd_helper.register_drop_target(self, self.on_files_dropped)
+            self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _setup_theme(self):
         if self.dark_mode:
@@ -466,6 +468,7 @@ class BookEditorWindow(tk.Toplevel):
         self.canvas.bind("<ButtonRelease-1>", self._on_canvas_release)
         self.canvas.bind("<Button-3>", self._on_canvas_right_click)
         self.canvas.bind("<Double-Button-1>", self._on_canvas_double_click)
+        self.canvas.bind("<MouseWheel>", self._on_mousewheel)
         self.bind("<MouseWheel>", self._on_mousewheel)
 
         # Keyboard shortcuts
@@ -534,8 +537,11 @@ class BookEditorWindow(tk.Toplevel):
                             doc.close()
                     except Exception as err:
                         err_msg = str(err)
-                        if not self._closed and self.winfo_exists():
-                            self.after(0, lambda m=err_msg: messagebox.showerror("Error Loading PDF", m))
+                        if not self._closed:
+                            try:
+                                self.after(0, lambda m=err_msg: messagebox.showerror("Error Loading PDF", m) if self.winfo_exists() else None)
+                            except Exception:
+                                pass
             elif self.book_source.is_dir():
                 img_files = sorted(
                     [p for p in self.book_source.iterdir() if p.suffix.lower() in SUPPORTED_IMAGE_EXTS],
@@ -575,7 +581,7 @@ class BookEditorWindow(tk.Toplevel):
                 self.render_grid()
 
             try:
-                if not self._closed and self.winfo_exists():
+                if not self._closed:
                     self.after(0, _done)
             except Exception:
                 pass
@@ -1490,7 +1496,7 @@ class BookEditorWindow(tk.Toplevel):
                         self.btn_save_as.config(state=tk.NORMAL)
                         self.lbl_status.config(text="Save cancelled — close any external viewer holding the PDF and click Save again.")
 
-                    if self.winfo_exists():
+                    if not self._closed:
                         self.after(0, _cancelled)
                     return
 
@@ -1500,7 +1506,8 @@ class BookEditorWindow(tk.Toplevel):
                     # Re-point in-memory page items to the newly saved PDF so subsequent saves
                     # in the same editor session use the updated page order cleanly.
                     self.book_source = saved_path
-                    self.title(f"Visual Page Rearranger & Cover Editor - {saved_path.name}")
+                    if not self._is_embedded_panel:
+                        self.title(f"Visual Page Rearranger & Cover Editor - {saved_path.name}")
                     self.lbl_title.config(text=f"Editing: {saved_path.name}")
                     for idx, p in enumerate(self.pages):
                         old_rot = p.rotation
@@ -1526,7 +1533,7 @@ class BookEditorWindow(tk.Toplevel):
                     if self.on_save_callback:
                         self.on_save_callback(saved_path)
 
-                if self.winfo_exists():
+                if not self._closed:
                     self.after(0, _success)
 
             except Exception as err:
@@ -1539,7 +1546,7 @@ class BookEditorWindow(tk.Toplevel):
                     self.btn_save_as.config(state=tk.NORMAL)
                     messagebox.showerror("Error Saving PDF", m, parent=self)
 
-                if self.winfo_exists():
+                if not self._closed:
                     self.after(0, _fail)
             finally:
                 if new_doc is not None:
@@ -1580,3 +1587,51 @@ class BookEditorWindow(tk.Toplevel):
         self._stop_autoscroll()
         self._closed = True
         self.destroy()
+
+
+class BookEditorWindow(_BookEditorBase, tk.Toplevel):
+    """Visual Page Rearranger & Book Editor standalone window."""
+
+    _is_embedded_panel = False
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        book_source: Union[str, Path],
+        dark_mode: bool = True,
+        on_save_callback: Optional[callable] = None,
+        on_before_save_callback: Optional[callable] = None,
+    ):
+        tk.Toplevel.__init__(self, parent)
+        self._init_editor(
+            parent,
+            book_source,
+            dark_mode=dark_mode,
+            on_save_callback=on_save_callback,
+            on_before_save_callback=on_before_save_callback,
+        )
+
+
+class BookEditorPanel(_BookEditorBase, tk.Frame):
+    """Embeddable Visual Page Rearranger & Book Editor panel for inside a top-level Notebook tab."""
+
+    _is_embedded_panel = True
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        book_source: Union[str, Path],
+        dark_mode: bool = True,
+        on_save_callback: Optional[callable] = None,
+        on_before_save_callback: Optional[callable] = None,
+    ):
+        tk.Frame.__init__(self, parent)
+        self._init_editor(
+            parent,
+            book_source,
+            dark_mode=dark_mode,
+            on_save_callback=on_save_callback,
+            on_before_save_callback=on_before_save_callback,
+        )
+        if hasattr(self, "canvas"):
+            self.canvas.bind("<ButtonPress-1>", lambda _e: self.focus_set(), add="+")

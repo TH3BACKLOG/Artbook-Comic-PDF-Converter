@@ -1429,15 +1429,15 @@ def create_translated_pdf(
     src_lang: str = 'ja',
     dest_lang: str = 'en',
     engine: str = 'auto',
+    ollama_model: str = '',
     page_callback: callable = None,
     cancel_event: threading.Event | None = None
 ) -> tuple[Path | None, list[dict]]:
     """
     Optional Scanlation Mode:
     Detects text on each page, translates it, replaces/inpaints the original text in-place,
-    and compiles into '<Folder_Name> [English Translated].pdf'.
-    Supports cancellation via `cancel_event`.
-    Returns (translated_pdf_path, page_translations_list).
+    streams pages via temporary disk storage for flat RAM usage, and compiles into
+    '<Folder_Name> [English Translated].pdf'.
     """
     import translator
 
@@ -1455,7 +1455,8 @@ def create_translated_pdf(
     total_images = len(image_paths)
     target_dir = Path(output_dir) if output_dir else folder.parent
     target_dir.mkdir(parents=True, exist_ok=True)
-    out_pdf_path = target_dir / f"{folder.name} [English Translated].pdf"
+    lang_tag = "English Translated" if dest_lang == "en" else f"{dest_lang.upper()} Translated"
+    out_pdf_path = target_dir / f"{folder.name} [{lang_tag}].pdf"
 
     if out_pdf_path.exists() and not overwrite:
         if page_callback:
@@ -1463,96 +1464,97 @@ def create_translated_pdf(
         return out_pdf_path, []
 
     start_time = time.time()
-    translated_imgs = []
     page_data = []
 
-    try:
-        for idx, img_path in enumerate(image_paths, 1):
-            if cancel_event and cancel_event.is_set():
-                for im in translated_imgs:
-                    try:
-                        im.close()
-                    except Exception:
-                        pass
-                if out_pdf_path.exists():
-                    try:
-                        out_pdf_path.unlink()
-                    except Exception:
-                        pass
+    with tempfile.TemporaryDirectory(prefix="folder_trans_", ignore_cleanup_errors=True) as temp_dir_str:
+        temp_dir = Path(temp_dir_str)
+        temp_jpgs: list[Path] = []
+
+        try:
+            for idx, img_path in enumerate(image_paths, 1):
+                if cancel_event and cancel_event.is_set():
+                    if out_pdf_path.exists():
+                        try:
+                            out_pdf_path.unlink()
+                        except Exception:
+                            pass
+                    if page_callback:
+                        page_callback(idx, total_images, "Cancelled by user.")
+                    print(f"\n  [!] Translation of '{folder.name}' cancelled by user.")
+                    return None, []
+
                 if page_callback:
-                    page_callback(idx, total_images, "Cancelled by user.")
-                print(f"\n  [!] Translation of '{folder.name}' cancelled by user.")
+                    page_callback(idx, total_images, f"Translating page {idx}/{total_images}: {img_path.name}")
+                else:
+                    print_cli_progress_bar(idx, total_images, prefix="Translating: ", suffix=img_path.name[:20])
+
+                scanned_img, data = translator.translate_and_typeset_image(
+                    img_path,
+                    src_lang=src_lang,
+                    dest_lang=dest_lang,
+                    engine=engine,
+                    ollama_model=ollama_model,
+                    page_name=img_path.name,
+                )
+                try:
+                    tmp_file = temp_dir / f"page_{idx:05d}.jpg"
+                    save_q = 98 if quality >= 95 else quality
+                    scanned_img.convert("RGB").save(tmp_file, "JPEG", quality=save_q, subsampling=0)
+                    temp_jpgs.append(tmp_file)
+                    page_data.append(data)
+                finally:
+                    scanned_img.close()
+
+            if cancel_event and cancel_event.is_set():
+                return None, []
+
+            if not temp_jpgs:
                 return None, []
 
             if page_callback:
-                page_callback(idx, total_images, f"Translating page {idx}/{total_images}: {img_path.name}")
+                page_callback(total_images, total_images, "Compiling Translated PDF...")
+
+            if HAS_IMG2PDF:
+                with open(out_pdf_path, "wb") as f:
+                    f.write(img2pdf.convert([str(p) for p in temp_jpgs]))
             else:
-                print_cli_progress_bar(idx, total_images, prefix="Translating: ", suffix=img_path.name[:20])
-
-            # Typeset image and collect metadata
-            scanned_img, data = translator.translate_and_typeset_image(
-                img_path,
-                src_lang=src_lang,
-                dest_lang=dest_lang,
-                engine=engine
-            )
-            translated_imgs.append(scanned_img)
-            page_data.append(data)
-
-        if cancel_event and cancel_event.is_set():
-            for im in translated_imgs:
+                first_img = None
+                remaining = []
                 try:
-                    im.close()
-                except Exception:
-                    pass
+                    first_img = Image.open(temp_jpgs[0])
+                    remaining = [Image.open(p) for p in temp_jpgs[1:]]
+                    first_img.save(
+                        out_pdf_path,
+                        "PDF",
+                        resolution=200.0,
+                        save_all=True,
+                        append_images=remaining,
+                        quality=quality,
+                        subsampling=0,
+                    )
+                finally:
+                    if first_img:
+                        first_img.close()
+                    for im in remaining:
+                        im.close()
+
+            elapsed = time.time() - start_time
+            size_str = format_size(out_pdf_path.stat().st_size)
+            if page_callback:
+                page_callback(total_images, total_images, f"Translated PDF Saved ({size_str})")
+            else:
+                print_cli_progress_bar(total_images, total_images, prefix="Completed:  ", suffix=f"Done in {elapsed:.1f}s")
+
+            return out_pdf_path, page_data
+
+        except Exception as e:
+            print(f"\n    [!] Error creating translated PDF for '{folder.name}': {e}")
             if out_pdf_path.exists():
                 try:
                     out_pdf_path.unlink()
                 except Exception:
                     pass
-            return None, []
-
-        if not translated_imgs:
-            return None, []
-
-        if page_callback:
-            page_callback(total_images, total_images, "Compiling Translated PDF...")
-
-        first_img = translated_imgs[0]
-        remaining = translated_imgs[1:] if len(translated_imgs) > 1 else []
-
-        first_img.save(
-            out_pdf_path,
-            "PDF",
-            resolution=100.0,
-            save_all=True,
-            append_images=remaining,
-            quality=quality,
-            subsampling=0
-        )
-
-        # Free image memory
-        first_img.close()
-        for im in remaining:
-            im.close()
-
-        elapsed = time.time() - start_time
-        size_str = format_size(out_pdf_path.stat().st_size)
-        if page_callback:
-            page_callback(total_images, total_images, f"Translated PDF Saved ({size_str})")
-        else:
-            print_cli_progress_bar(total_images, total_images, prefix="Completed:  ", suffix=f"Done in {elapsed:.1f}s")
-
-        return out_pdf_path, page_data
-
-    except Exception as e:
-        print(f"\n    [!] Error creating translated PDF for '{folder.name}': {e}")
-        if out_pdf_path.exists():
-            try:
-                out_pdf_path.unlink()
-            except Exception:
-                pass
-        return None, page_data
+            return None, page_data
 
 
 def run_interactive():

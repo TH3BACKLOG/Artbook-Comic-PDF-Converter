@@ -57,19 +57,19 @@ except ImportError:
 SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".gif"}
 
 
-class ComicReaderWindow(tk.Toplevel):
-    """Modern Comic & Artbook Reader Window."""
+class _ComicReaderBase:
+    """Shared implementation for both standalone ComicReaderWindow and embedded ComicReaderPanel."""
 
     RAW_CACHE_MAX = 12
+    _is_embedded_panel = False
 
-    def __init__(
+    def _init_reader(
         self,
-        parent: tk.Tk,
+        parent: tk.Misc,
         book_source: Union[str, Path],
         dark_mode: bool = True,
         initial_page: int = 0,
     ):
-        super().__init__(parent)
         self.parent = parent
         self.book_source = Path(book_source)
         self.dark_mode = dark_mode
@@ -97,8 +97,6 @@ class ComicReaderWindow(tk.Toplevel):
         self._temp_cleanup_dir: Optional[tempfile.TemporaryDirectory] = None
 
         # Data sources & LRU caches for smooth navigation/zoom
-        # Note: Disk PDFs use _disk_pdf_path via _borrow_pdf_doc() so the Reader never holds
-        # a persistent Windows file lock (Sumatra-style lock-free viewing & in-place editing).
         self.pdf_doc: Optional["pdfium.PdfDocument"] = None  # In-memory archive PDFs only
         self._disk_pdf_path: Optional[Path] = None
         self._disk_pdf_sig: Optional[Tuple[int, int]] = None
@@ -123,13 +121,15 @@ class ComicReaderWindow(tk.Toplevel):
         self.drag_start_y = 0
         self._did_pan_or_drag = False
 
-        self.title(f"Artbook & Comic Reader - {self.book_source.name}")
-        self.geometry("1180x860")
-        self.minsize(640, 460)
+        if not self._is_embedded_panel:
+            self.title(f"Artbook & Comic Reader - {self.book_source.name}")
+            self.geometry("1180x860")
+            self.minsize(640, 460)
 
         self._setup_theme()
         self._build_ui()
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        if not self._is_embedded_panel:
+            self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._load_book()
 
     def _setup_theme(self):
@@ -1170,7 +1170,11 @@ class ComicReaderWindow(tk.Toplevel):
 
     def toggle_fullscreen(self):
         self.is_fullscreen = not self.is_fullscreen
-        self.attributes("-fullscreen", self.is_fullscreen)
+        top_win = self.winfo_toplevel()
+        try:
+            top_win.attributes("-fullscreen", self.is_fullscreen)
+        except Exception:
+            pass
         if self.is_fullscreen:
             self.top_bar.pack_forget()
             self.bottom_bar.pack_forget()
@@ -1583,7 +1587,8 @@ class ComicReaderWindow(tk.Toplevel):
                 self._upscaled_cache.clear()
                 self._upscale_bypass.clear()
                 self.book_source = Path(new_target_path)
-                self.title(f"Artbook & Comic Reader - {self.book_source.name}")
+                if not self._is_embedded_panel:
+                    self.title(f"Artbook & Comic Reader - {self.book_source.name}")
                 self.lbl_title.config(
                     text=self.book_source.name[:28] + ("…" if len(self.book_source.name) > 28 else "")
                 )
@@ -1620,12 +1625,46 @@ class ComicReaderWindow(tk.Toplevel):
         self._upscaled_cache.clear()
         self._sidebar_photos.clear()
         self.destroy()
-        if self.master and isinstance(self.master, tk.Tk):
+        if not self._is_embedded_panel and self.master and isinstance(self.master, tk.Tk):
             try:
                 if not self.master.winfo_viewable():
                     self.master.destroy()
             except Exception:
                 pass
+
+
+class ComicReaderWindow(_ComicReaderBase, tk.Toplevel):
+    """Modern Comic & Artbook Reader Window (standalone Toplevel)."""
+
+    _is_embedded_panel = False
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        book_source: Union[str, Path],
+        dark_mode: bool = True,
+        initial_page: int = 0,
+    ):
+        tk.Toplevel.__init__(self, parent)
+        self._init_reader(parent, book_source, dark_mode=dark_mode, initial_page=initial_page)
+
+
+class ComicReaderPanel(_ComicReaderBase, tk.Frame):
+    """Embeddable Comic & Artbook Reader Panel for inside a top-level Notebook tab."""
+
+    _is_embedded_panel = True
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        book_source: Union[str, Path],
+        dark_mode: bool = True,
+        initial_page: int = 0,
+    ):
+        tk.Frame.__init__(self, parent)
+        self._init_reader(parent, book_source, dark_mode=dark_mode, initial_page=initial_page)
+        if hasattr(self, "canvas"):
+            self.canvas.bind("<ButtonPress-1>", lambda _e: self.focus_set(), add="+")
 
 
 if __name__ == "__main__":

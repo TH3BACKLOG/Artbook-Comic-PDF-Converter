@@ -40,13 +40,14 @@ Includes a **built-in Sumatra-style Comic & Artbook Reader**, **Visual Page Rear
   - Multi-folder, recursive, and cross-folder scanning for lower-res PDFs superseded by `[300 DPI]` versions, already-converted archives/folders, and exact SHA-256 binary duplicates.
   - Safe disposal to the **Windows Recycle Bin** (`send2trash`) and strict **Subfolder Preservation Guard** when cleaning source scan folders.
 
-- **🖥️ Modern Desktop GUI (`gui.py`)**:
-  - **🌙 Dark Mode / ☀️ Light Mode** dynamic theme switching and automatic `settings.json` persistence.
-  - Interactive sortable columns across all tables, dual real-time progress bars (Current Item & Overall Batch), and clean process cancellation.
+- **🖥️ Unified Top-Tabbed Studio GUI (`gui.py`)**:
+  - **7 Top-Level Program Tabs** for instant 1-click switching across every tool in the suite: **`📚 PDF Converter`**, **`🌐 Translator`**, **`📖 Comic Reader`**, **`✏️ Page Editor`**, **`🕹️ Game Gallery Ripper`**, **`🧹 Duplicate Cleaner`**, and **`🧩 Sprite & Art Apps`** (each with optional `↗ Pop Out Window` support).
+  - **🌙 Dark / ☀️ Light Mode** dynamic theme switching, collapsible `📋 Activity Log` drawer, sortable columns across all tables, slim shared dual-progress footer, and automatic `settings.json` persistence.
 
-- **🌐 Optional Japanese Translation & Scanlation (`translator.py`)**:
-  - Direct PDF-to-PDF translation without manual extraction (`<Book_Title> [English Translated].pdf`) and/or Markdown/Text companion guides.
-  - Supports EasyOCR, Tesseract, free Google Translate, and offline Vision AI via [Ollama](https://ollama.com) (`llama3.2-vision`).
+- **🌐 Ready-to-Use Japanese, Manga & Artbook Translator (`translator.py`)**:
+  - **Zero-Install Windows 10/11 Native WinRT OCR**: Automatically uses built-in `Windows.Media.Ocr` (`ja`, `en-US`, `fr-FR`, etc.) via a warm background stream worker (~40ms/page) with smart vertical manga & horizontal caption speech-bubble clustering—plus automatic `EasyOCR` and `Tesseract` support if installed.
+  - **Multi-Engine Cloud & Offline Local AI**: Supports batched free Google Translate (`auto`), **100% offline local AI** via auto-discovered [Ollama](https://ollama.com) LLMs (`qwen3:8b`, `llama3.1:8b`, `gemma4`, etc.), and full-page Ollama Vision models.
+  - **Live Side-by-Side Scanlation Preview & Batch Export**: Preview Original vs. English In-Place Typeset pages live before generating `<Book_Title> [English Translated].pdf` and/or `.md`/`.txt` companion reading guides.
 
 - **🕹️ Universal Game Gallery, Sprite & Archive Ripper (`capcom_arc_extractor.py` & `capcom_extractor.bat`)**:
   - Pure-Python, strictly read-only game artbook, museum gallery, and sprite sheet extractor across multiple game engines — no external CLI tools required:
@@ -97,11 +98,11 @@ python folder_to_pdf.py "path/to/my_book.pdf" --high-res
 ## 🛠️ Project Structure
 
 ```text
-├── gui.py                        # Desktop GUI (Dark Mode, Dual Tabs, Directory Filters, Aseprite & Duplicate Manager)
+├── gui.py                        # Unified Top-Tabbed Studio GUI (Converter, Translator, Reader, Editor, Ripper, Duplicates, Art Apps)
 ├── folder_to_pdf.py              # Core PDF conversion, archive extraction, 300 DPI re-render & CLI
-├── reader.py / reader.bat        # Built-in Comic & Artbook Reader (Spreads, 2-Stage Zoom/Pan, Smooth Upscale & Archive Streaming)
-├── book_editor.py                # Visual Page Rearranger, Cover Editor & Multi-Page Aseprite/Photoshop Export
-├── translator.py                 # Japanese OCR, Vision AI & In-Place Scanlation Engine
+├── reader.py / reader.bat        # Built-in Comic & Artbook Reader (Window & Embedded Tab Panel)
+├── book_editor.py                # Visual Page Rearranger & Cover Editor (Window & Embedded Tab Panel)
+├── translator.py                 # Windows Native WinRT OCR + Google Translate + Local Ollama AI Scanlation Engine
 ├── dnd_helper.py                 # 64-bit Windows Drag & Drop + Aseprite / Photoshop / Clip Studio Integration
 ├── tts_helper.py                 # Offline Text-to-Speech Narration Engine
 ├── upscale_helper.py             # Smooth Anti-Ringing Page Upscaler (OpenCV CIE-LAB, Tiled ONNX & Real-ESRGAN)

@@ -53,29 +53,19 @@
 - Runs `folder_to_pdf.py` in interactive mode.
 - Probes `C:\Python314\python.exe`, `py -3`, `py`, then `PATH` identically to `start.bat` to avoid the WindowsApps stub.
 
-### `gui.py` (Desktop GUI)
-- Built with Tkinter and ttk with full dynamic Dark Mode (`🌙 Dark Mode`) and Light Mode (`☀️ Light Mode`) switching.
-- **Dual-Tab Notebook**:
-  - `📁 Folders & Comic Archives (CBR/CBZ)`: Discovers image folders and comic archives, displays content counts, and compiles them to PDFs.
-  - `📄 Existing PDF Files`: Discovers raw `.pdf` files in the library (excluding already translated companions) with an `➕ Add PDF File(s)...` manual picker.
-- **Interactive Treeview Column Sorting**: All table columns (Name, Directory/Subfolder, Content/Pages, Status, Size) are sortable ascending/descending by clicking any column header. Clicking "Status" groups "Ready" books at the top.
-- **Directory Filtering & File/Folder Separation**:
-  - Top `📁 Directory Filter` toolbar on both Folders and PDFs tabs (`All Directories (N)` + discovered relative subfolders) with `Clear`, `☑ Select Directory`, and `📁 Move Selected...` buttons.
-  - Right-click context menu & toolbar actions to isolate loose scan images into a subfolder (`📂 Separate N Loose Images into Subfolder...`) or move selected folders/files into categorized directories (`📁 Move Selected to Subfolder...`).
-  - `📁 Preserve subfolder directory structure in custom output` toggle mirrors relative subfolder hierarchies inside custom output directories.
-- **Aseprite & Sprite/Anatomy Studio Integration**:
-  - Action bar `👾 Import Image(s) to Aseprite...` file picker, per-tab `👾 Aseprite` toolbar buttons, and right-click context menu options on both Folders/Archives and Existing PDFs tabs.
-  - Supports flexible PDF page range expressions (`1`, `1-4`, `1,3,5`) via `_parse_page_spec()`, exporting crisp 200 DPI lossless PNG copies to `DRAG_TEMP_DIR` before launching Aseprite.
-  - Top-bar `🧩 Sprite & Anatomy Studio` launcher button and right-click `"🧩 Open in Sprite & Anatomy Studio"` context menu actions to open folders or PDFs directly in `D:\Books\Sprites\sprite_anatomy_studio.py`.
-- **Persistent Settings & Drive Validation**:
-  - Automatically loads and saves user preferences to `settings.json` (theme, quality, DPI, overwrite, deletion preferences, directories, translation modes, and duplicate filters).
-  - Validates drive-letter anchors on startup and via `_resolve_validated_custom_out()` before batch runs so unplugged or remapped drives never trigger `[WinError 3]`.
-- **Dedicated Duplicate Manager (`DuplicateManagerWindow`)**: Modal dialog for deep multi-folder, recursive, and cross-folder duplicate scanning and safe Recycle Bin deletion.
-- **Dynamic Action Button & Batch Modes**: Toggle between `Separate PDFs (One PDF per folder - Default)` and `Combine into 1 PDF (Merge all selected folders)`.
-- **Context Menu & Selection Safeguards**: Right-click context menu preserves multi-item selection sets and performs file-existence validation before launching Windows Explorer / Reader / Aseprite.
-- **Dual Progress Bars**: Real-time per-page status (Current Item) and multi-item batch status (Overall Batch).
-- **Logging Hooks**: `install_exception_hooks()` is invoked inside `main()` (never at module import time) to route uncaught UI/thread exceptions to `logs\error.log` and friendly dialogs. Operational events append to `logs\activity.log`.
-- **Windows Reader Setup**: Top-bar button to register `reader.bat` with Windows Explorer context menus and default file associations.
+### `gui.py` (Unified Top-Tabbed Studio GUI)
+- Built with Tkinter and ttk (`Program.TNotebook`) with dynamic Dark Mode (`🌙 Dark`) and Light Mode (`☀️ Light`) switching, compact 1-row global header, slim shared dual-progress footer, and collapsible `📋 Activity Log` drawer.
+- **7 Top-Level Program Switcher Tabs (`self.program_notebook`)**:
+  1. `📚 PDF Converter`: Sub-tabs for `📁 Scan Folders & Comic Archives (CBR/CBZ)` and `📄 Existing PDFs (300 DPI & Library)` alongside a clean `PDF Compilation & Output Settings` panel (`Separate PDFs` vs `Combine into 1 Master PDF`, quality presets, subfolder preservation, and opt-in Recycle Bin cleanup).
+  2. `🌐 Translator`: Full Book, Manga & Artbook Translator Studio with live Engine Diagnostics badges (`Windows Native OCR`, `Cloud Translate`, and auto-discovered local `Ollama` models), 1-click `▶ Start Ollama` & `🧪 Test Translator`, book/PDF/folder queue, **Live Side-by-Side Original vs. English Scanlated Page Preview**, and batch scanlation/guide generation.
+  3. `📖 Comic Reader`: Hosts `ComicReaderPanel` (`reader.py`) directly inside the tab with a library book dropdown, file/folder pickers, `↗ Pop Out Window`, and Windows default PDF/CBZ association setup.
+  4. `✏️ Page Editor`: Hosts `BookEditorPanel` (`book_editor.py`) directly inside the tab with a book/folder selector, inbound drag-and-drop page insertion, and `↗ Pop Out Window`.
+  5. `🕹️ Game Gallery Ripper`: Lazy-loaded embedded `CapcomArcExtractorWindow` (`capcom_arc_extractor.py`) right inside the tab (plus `↗ Pop Out Window`).
+  6. `🧹 Duplicate Cleaner`: Lazy-loaded embedded `DuplicateManagerWindow` right inside the tab (plus `↗ Pop Out Window`).
+  7. `🧩 Sprite & Art Apps`: Direct launcher cards for **Sprite & Anatomy Studio** (`D:\Books\Sprites\sprite_anatomy_studio.py` — Splitter & Builder modes), **Aseprite**, **Adobe Photoshop**, and **Clip Studio Paint**.
+- **Interactive Treeview Column Sorting & Directory Filtering**: Sortable columns across all tables, subfolder filter comboboxes, `📂 Separate Loose Images into Subfolder...`, and `📁 Move Selected to Subfolder...`.
+- **Persistent Settings & Drive Validation**: Saves user preferences (including `ollama_model` and `show_log`) to `settings.json` and validates drive-letter anchors via `_resolve_validated_custom_out()`.
+- **Logging Hooks**: `install_exception_hooks()` is invoked inside `main()` (never at module import time) to route uncaught UI/thread exceptions to `logs\error.log`. Operational events append to `logs\activity.log`.
 
 ### `folder_to_pdf.py` (CLI & Core Logic)
 - `find_image_folders(...)`: Discovers folders with valid image files.
@@ -91,19 +81,20 @@
 - `resolve_output_dir(...)`: Resolves destination directory for batch conversions, optionally mirroring relative subfolder structures (`--preserve-dir-structure`).
 
 ### `translator.py` (Translation Engine)
-- **PDF Translation Pipeline**:
-  - `get_pdf_page_count(pdf_path: Path) -> int`
-  - `render_pdf_page_to_image(doc_or_path, page_idx, dpi=200) -> Image.Image`: High-speed memory rendering via `pypdfium2`.
-  - `translate_pdf_file(...)`: Renders pages on demand, streams intermediate typeset images to `tempfile.TemporaryDirectory` (flat memory footprint), and outputs `<Book_Title> [English Translated].pdf` and/or companion guides.
-- **Image Translation Pipeline**:
-  - `translate_and_typeset_image(...)` & `translate_page(...)`: Accepts file paths (`Path`, `str`) or in-memory `PIL.Image.Image` objects directly, closing opened file handles in `try...finally`.
-  - `ocr_detect_boxes(...)` (aliased as `detect_text_bubbles(...)` for `tts_helper.py`): OCR detection via EasyOCR, Tesseract, or Ollama bounding box prompts.
-  - In-place white-out bubble cleaning and centered autowrapped English typesetting with dynamic font scaling.
+- **Built-in Windows 10/11 Native WinRT OCR (`_WindowsOcrBridge`)**:
+  - Zero-install persistent background PowerShell WinRT stream worker (`Windows.Media.Ocr.OcrEngine`, `CREATE_NO_WINDOW`) supporting installed Windows language packs (`ja`, `en-US`, `fr-FR`, etc.) at ~40ms/page, with katakana `ー` normalization and automatic fallback to `EasyOCR` or `Tesseract` if installed.
+  - `_cluster_ocr_lines_into_blocks(...)`: Merges adjacent horizontal caption lines and vertical Japanese manga columns into unified speech-bubble bounding boxes.
+- **Multi-Backend Translation & Ollama Auto-Discovery**:
+  - `auto` (Windows Native OCR + batched Google Translate `free_translate_batch` + MyMemory & offline Ollama fallback), `ollama_ocr` (100% offline Windows Native OCR + local Ollama LLM such as `qwen3:8b` / `llama3.1:8b` with `<think>` tag stripping), and `ollama` (full-page Vision AI).
+  - `list_local_ollama_models()`, `ensure_ollama_running()`, and `get_translator_diagnostics()` auto-discover installed Ollama models from `~/.ollama/models/manifests` and `/api/tags`.
+- **PDF & Folder Scanlation Pipeline**:
+  - `translate_pdf_file(...)` & `folder_to_pdf.create_translated_pdf(...)`: Stream rendered/scanlated pages through `tempfile.TemporaryDirectory` + `img2pdf` for flat RAM usage, median-perimeter background inpainting, contrast-stroked autowrapped typesetting, and companion `.md`/`.txt` reading guides.
 
 ### `settings.json` (User Configuration)
 - Automatically persists all user selections, quality presets, DPI, deletion settings, output directory paths, translation settings, and duplicate search configurations. Ignored by git.
 
 ### `book_editor.py` (Visual Page Rearranger & Book Editor)
+- Exports both standalone `BookEditorWindow(tk.Toplevel)` and embeddable `BookEditorPanel(tk.Frame)` (hosted inside the `✏️ Page Editor` top tab).
 - Visual gallery of page thumbnails with `[★ COVER (Page 1)]` and `[🔚 BACK COVER (Page N)]` badges and multi-selection (`Shift+Click`, `Ctrl+Click`, `Ctrl+A`, and empty-space rubber-band marquee drag).
 - Multi-page drag & drop and `◀ Left` / `▶ Right` block reordering with live cyan insertion-slot indicators, floating page-count drag badge, cursor-following smooth edge **auto-scroll**, and window-scoped `<MouseWheel>` scrolling.
 - `⭐ Set as Cover` (Move to First), `🔚 Set as Back Cover` (Move to Last), and `✨ Smooth Upscale 2x` page enhancement buttons & right-click menu actions.
@@ -112,6 +103,7 @@
 - Lock-hardened atomic lossless compilation & saving (`_atomic_replace_file`) using `pypdfium2`, `img2pdf`, Read-Only attribute clearing, transient lock retries, interactive Retry / Save-As lock recovery, and post-save page re-indexing so interrupted writes or open viewers never corrupt or lose edits.
 
 ### `reader.py` & `reader.bat` (Built-in Comic & Artbook Reader)
+- Exports both standalone `ComicReaderWindow(tk.Toplevel)` and embeddable `ComicReaderPanel(tk.Frame)` (hosted inside the `📖 Comic Reader` top tab).
 - Lightweight, high-speed reader (Sumatra PDF alternative) powered by `pypdfium2` and Pillow.
 - **Lock-Free Disk PDF Viewing & Auto-Reload**: Opens and closes `pypdfium2` disk handles on demand (`_borrow_pdf_doc`) so `.pdf` files are never locked on disk while open in the Reader, and automatically reloads on `<FocusIn>` if edited externally.
 - **Fast Caching & Smooth Zoom/Pan**:
@@ -203,3 +195,4 @@
 25. **Multi-Page Drag Reordering, Cursor Auto-Scroll & Back Cover (`book_editor.py`)**: Added `[🔚 BACK COVER]` badge & `🔚 Set as Back Cover` action, marquee box selection, multi-page drag-and-drop & `◀ Left`/`▶ Right` block movement, and smooth viewport edge auto-scrolling while dragging.
 26. **Unified Sprite & Anatomy Studio Integration (`gui.py` + `D:\Books\Sprites\sprite_anatomy_studio.py`)**: Integrated 1-click toolbar & context-menu launch into the companion 3-tab Sprite & Anatomy Studio (Anatomy/Sprite Photo Splitter with border-flood BG removal & grid slicing, Sprite Sheet `.PNG`/`.JSON` + 300 DPI PDF Builder, and Weapons Fighter / 3D Loomis Head Generators).
 27. **Universal Game Gallery, Sprite & Archive Ripper (`capcom_arc_extractor.py`, `capcom_extractor.bat`, `gui.py`)**: Pure-Python, read-only multi-format game extractor & live previewer supporting Capcom `.arc`/`.tex` (*CFC 1 & 2*, *MvC*, *UMvC3*), Digital Eclipse `.mbundle`/`bplist00` (*Street Fighter 30th Anniversary Collection*), DirectX `DX10` `.dds` (*SHINOBI: Art of Vengeance* 7016×2480 Digital Artbook), Unity `UnityFS` `.bundle`/`.assets` (*NINJA GAIDEN: Ragebound*, *SHINOBI*), Dimps `#EMB`/`#EMZ` (*SSFIV: AE*), Godot `.pck`, and universal embedded `PNG`/`DDS`/`WEBP` signature carving with 1-click PNG + 300 DPI Artbook PDF export.
+28. **Unified Top-Tabbed Studio UI & Zero-Install Windows Native OCR + Ollama Translator (`gui.py`, `translator.py`, `reader.py`, `book_editor.py`, `capcom_arc_extractor.py`)**: Redesigned `gui.py` with 7 top-level program tabs (`📚 PDF Converter`, `🌐 Translator`, `📖 Comic Reader`, `✏️ Page Editor`, `🕹️ Game Gallery Ripper`, `🧹 Duplicate Cleaner`, `🧩 Sprite & Art Apps`), embeddable panels (`ComicReaderPanel`, `BookEditorPanel`, embedded Ripper & Duplicate Manager), collapsible Activity Log drawer, persistent Windows 10/11 WinRT Native OCR bridge (`ja`, `en-US`, `fr-FR`) with speech-bubble clustering, batched Google Translate, and auto-discovered local Ollama LLM translation (`qwen3:8b`, `llama3.1:8b`, etc.) with live side-by-side page scanlation preview.

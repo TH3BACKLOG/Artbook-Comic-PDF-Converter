@@ -2466,21 +2466,25 @@ class CapcomArcExtractorWindow:
     NINJA GAIDEN Ragebound, Dimps #EMB/#EMZ, Godot .PCK, and Embedded Image Carving.
     """
 
-    def __init__(self, parent_app=None, initial_paths: list[Path] | None = None):
+    def __init__(self, parent_app=None, initial_paths: list[Path] | None = None, container: tk.Widget | None = None):
         self.app = parent_app
-        self.standalone = parent_app is None
+        self.embedded = container is not None
+        self.standalone = (parent_app is None) and not self.embedded
         self.dark_mode = parent_app.dark_mode if parent_app is not None else True
 
-        if self.standalone:
+        if self.embedded:
+            self.top = container
+        elif self.standalone:
             self.top = tk.Tk()
             self._setup_standalone_styles(self.dark_mode)
         else:
             self.top = tk.Toplevel(parent_app.root)
             self.top.transient(parent_app.root)
 
-        self.top.title("🕹️ Game Gallery, Sprite & Archive Ripper (.ARC / .MBUNDLE / Unity .BUNDLE / .DDS / .EMB / .PAK)")
-        self.top.geometry("1260x770")
-        self.top.minsize(980, 620)
+        if not self.embedded:
+            self.top.title("🕹️ Game Gallery, Sprite & Archive Ripper (.ARC / .MBUNDLE / Unity .BUNDLE / .DDS / .EMB / .PAK)")
+            self.top.geometry("1260x770")
+            self.top.minsize(980, 620)
 
         self.installed_games = discover_installed_games()
         self.groups_data: list[dict] = []
@@ -2515,15 +2519,19 @@ class CapcomArcExtractorWindow:
 
         self._build_ui()
         self.apply_theme(self.dark_mode)
-        self.top.protocol("WM_DELETE_WINDOW", self._on_close)
-
-        dnd_helper.register_drop_target(self.top, self._on_files_dropped)
+        if not self.embedded:
+            self.top.protocol("WM_DELETE_WINDOW", self._on_close)
+            dnd_helper.register_drop_target(self.top, self._on_files_dropped)
 
         if initial_paths:
             self._load_dropped_or_custom_paths(initial_paths)
         elif self.installed_games:
             self.preset_cb.current(0)
-            self._on_preset_selected()
+            if self.embedded:
+                self.status_var.set("Scanning selected Steam game...")
+                self.top.after(50, self._on_preset_selected)
+            else:
+                self._on_preset_selected()
         else:
             self.status_var.set("No Steam games auto-detected — click 'Browse Game Folder...' or drop any archive/texture files here.")
 
@@ -2555,9 +2563,10 @@ class CapcomArcExtractorWindow:
             except Exception:
                 pass
             self.preview_pil = None
-        if self.app is not None and hasattr(self.app, "active_capcom_window"):
+        if self.app is not None and hasattr(self.app, "active_capcom_window") and not self.embedded:
             self.app.active_capcom_window = None
-        self.top.destroy()
+        if not self.embedded:
+            self.top.destroy()
 
     def _setup_standalone_styles(self, dark: bool):
         style = ttk.Style(self.top)
@@ -2593,7 +2602,8 @@ class CapcomArcExtractorWindow:
         bg = "#1e1e1e" if dark else "#f5f6f8"
         canvas_bg = "#141417" if dark else "#e2e8f0"
         try:
-            self.top.configure(bg=bg)
+            if not self.embedded:
+                self.top.configure(bg=bg)
             if hasattr(self, "preview_canvas"):
                 self.preview_canvas.configure(bg=canvas_bg)
                 self._redraw_preview_canvas()
@@ -2818,7 +2828,15 @@ class CapcomArcExtractorWindow:
         )
         self.open_studio_btn.pack(side=tk.LEFT, padx=4)
 
-        ttk.Button(btn_row, text="Close", command=self._on_close).pack(side=tk.RIGHT)
+        if self.embedded:
+            if self.app is not None and hasattr(self.app, "open_capcom_extractor"):
+                ttk.Button(
+                    btn_row,
+                    text="↗ Pop Out Window",
+                    command=lambda: self.app.open_capcom_extractor(popout=True),
+                ).pack(side=tk.RIGHT)
+        else:
+            ttk.Button(btn_row, text="Close", command=self._on_close).pack(side=tk.RIGHT)
 
     # ==========================================================
     # SOURCE LOADING & SCANNING
