@@ -224,6 +224,8 @@ class PDFConverterApp:
         self.embedded_dupes = None
         self.embedded_reader_panel = None
         self.embedded_editor_panel = None
+        self.embedded_editor_panel_right = None
+        self.editor_split_active = False
         self.active_dupe_window = None
         self.active_capcom_window = None
 
@@ -1149,29 +1151,68 @@ class PDFConverterApp:
 
     def _build_editor_program_tab(self):
         bar = ttk.Frame(self.tab_editor, style="HeaderBar.TFrame", padding=(8, 5))
-        bar.pack(fill=tk.X, pady=(0, 6))
+        bar.pack(fill=tk.X, pady=(0, 4))
 
-        ttk.Label(bar, text="✏️ Edit Book / Folder:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 5))
+        ttk.Label(bar, text="✏️ PDF / Book 1:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 5))
         self.editor_book_var = tk.StringVar()
-        self.editor_book_cb = ttk.Combobox(bar, textvariable=self.editor_book_var, state="readonly", width=55)
+        self.editor_book_cb = ttk.Combobox(bar, textvariable=self.editor_book_var, state="readonly", width=42)
         self.editor_book_cb.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
         self.editor_book_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_editor_combo_chosen())
 
         ttk.Button(bar, text="📂 Open PDF...", command=self._browse_pdf_for_editor).pack(side=tk.LEFT, padx=2)
-        ttk.Button(bar, text="📁 Open Scan Folder...", command=self._browse_folder_for_editor).pack(side=tk.LEFT, padx=2)
-        ttk.Button(bar, text="↗ Pop Out Window", style="Action.TButton", command=self._popout_current_editor_book).pack(side=tk.LEFT, padx=4)
+        ttk.Button(bar, text="📁 Folder...", command=self._browse_folder_for_editor).pack(side=tk.LEFT, padx=2)
+        self.btn_split_editor = ttk.Button(
+            bar,
+            text="📖⇄📖 Split View (2nd PDF)",
+            style="Primary.TButton",
+            command=self.toggle_split_editor_view,
+        )
+        self.btn_split_editor.pack(side=tk.LEFT, padx=4)
+        ttk.Button(bar, text="↗ Pop Out Window", style="Action.TButton", command=self._popout_current_editor_book).pack(side=tk.LEFT, padx=2)
+
+        # Collapsible 2nd PDF Selector Bar for Dragging & Dropping Pages Between Two PDFs
+        self.editor_split_bar = ttk.Frame(self.tab_editor, style="HeaderBar.TFrame", padding=(8, 5))
+        ttk.Label(self.editor_split_bar, text="📖⇄📖 PDF / Book 2 (Right):", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 5))
+        self.editor_book2_var = tk.StringVar()
+        self.editor_book2_cb = ttk.Combobox(self.editor_split_bar, textvariable=self.editor_book2_var, state="readonly", width=42)
+        self.editor_book2_cb.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self.editor_book2_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_editor2_combo_chosen())
+        ttk.Button(self.editor_split_bar, text="📂 Open 2nd PDF...", command=self._browse_pdf_for_split_editor).pack(side=tk.LEFT, padx=2)
+        ttk.Button(self.editor_split_bar, text="📁 2nd Folder...", command=self._browse_folder_for_split_editor).pack(side=tk.LEFT, padx=2)
+        ttk.Button(self.editor_split_bar, text="✕ Close 2nd PDF", style="Danger.TButton", command=self.close_split_editor_view).pack(side=tk.LEFT, padx=4)
 
         self.editor_host_frame = ttk.Frame(self.tab_editor)
         self.editor_host_frame.pack(fill=tk.BOTH, expand=True)
 
+        self.editor_paned = ttk.PanedWindow(self.editor_host_frame, orient=tk.HORIZONTAL)
+        self.editor_paned.pack(fill=tk.BOTH, expand=True)
+
+        self.editor_left_pane = ttk.Frame(self.editor_paned)
+        self.editor_right_pane = ttk.Frame(self.editor_paned)
+        self.editor_paned.add(self.editor_left_pane, weight=1)
+
         self.editor_empty_lbl = ttk.Label(
-            self.editor_host_frame,
-            text="✏️ Choose any PDF or image folder above (or click 'Edit Pages' in PDF Converter) to reorder pages, set Front/Back Cover, or Smooth Upscale 2x.",
+            self.editor_left_pane,
+            text=(
+                "✏️ Choose a PDF or image folder above (or click 'Edit Pages' in PDF Converter).\n"
+                "Click '📖⇄📖 Split View (2nd PDF)' to open two PDFs side-by-side and drag & drop pages straight between them!"
+            ),
             style="Root.TLabel",
             anchor=tk.CENTER,
+            justify=tk.CENTER,
             font=("Segoe UI", 10),
         )
         self.editor_empty_lbl.pack(fill=tk.BOTH, expand=True)
+
+        self.editor_right_empty_lbl = ttk.Label(
+            self.editor_right_pane,
+            text="📖⇄📖 Choose a 2nd PDF or folder in the 'PDF / Book 2' bar above to drag & drop pages between both books!",
+            style="Root.TLabel",
+            anchor=tk.CENTER,
+            justify=tk.CENTER,
+            font=("Segoe UI", 10),
+        )
+        self.editor_right_empty_lbl.pack(fill=tk.BOTH, expand=True)
 
     # ==========================================================================
     # TAB 7: 🧩 SPRITE & ANATOMY STUDIO + EXTERNAL ART APPS
@@ -1257,32 +1298,43 @@ class PDFConverterApp:
             command=lambda: os.startfile(str(dnd_helper.DRAG_TEMP_DIR)),
         ).pack(fill=tk.X)
 
-        # Card 3: Adobe Photoshop, Clip Studio Paint & Windows Shell Integration (Full Width Bottom)
-        ps_card = ttk.LabelFrame(grid, text=" 🎨 Adobe Photoshop, Clip Studio Paint & System Integration ", padding="14")
+        # Card 3: Adobe Photoshop, Clip Studio Paint & Windows Shell Integration (Lossless PNG Output)
+        ps_card = ttk.LabelFrame(grid, text=" 🎨 Adobe Photoshop, Clip Studio Paint (Lossless PNG Output) & System Integration ", padding="14")
         ps_card.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 4))
 
         ps_exe = dnd_helper.find_photoshop_path()
         csp_exe = dnd_helper.find_clip_studio_path()
         det_str = (
-            f"Photoshop: {'✅ ' + str(ps_exe) if ps_exe else 'System Default PDF Handler'}    |    "
-            f"Clip Studio Paint: {'✅ ' + str(csp_exe) if csp_exe else 'Not Detected'}"
+            f"Photoshop: {'✅ ' + str(ps_exe) if ps_exe else 'Default Photo Editor (PNG)'}    |    "
+            f"Clip Studio Paint: {'✅ ' + str(csp_exe) if csp_exe else 'Not Detected (Exports PNG)'}"
         )
-        ttk.Label(ps_card, text=det_str, style="SubHeader.TLabel").pack(anchor=tk.W, pady=(0, 8))
+        ttk.Label(ps_card, text=det_str, style="SubHeader.TLabel").pack(anchor=tk.W, pady=(0, 4))
+        ttk.Label(
+            ps_card,
+            text="Automatically converts/outputs added images (JPG, WEBP, BMP, TIFF) and PDF pages into lossless 300 DPI PNG files before opening in Photoshop or Clip Studio Paint.",
+            style="Dim.TLabel",
+        ).pack(anchor=tk.W, pady=(0, 8))
 
         p_btns = ttk.Frame(ps_card, style="Card.TFrame")
         p_btns.pack(fill=tk.X)
         ttk.Button(
             p_btns,
-            text="🎨 Export Selected PDF Page 1 to Photoshop",
-            style="Action.TButton",
-            command=self.open_selected_pdf_in_photoshop,
+            text="🎨 Import Image(s) or PDF Pages to Photoshop (PNG)...",
+            style="Primary.TButton",
+            command=self.import_any_images_to_photoshop,
         ).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(
             p_btns,
-            text="🖌️ Export Selected PDF Page 1 to Clip Studio Paint",
+            text="🎨 Send Selected Library Item to Photoshop (PNG)",
+            style="Action.TButton",
+            command=self.open_selected_pdf_in_photoshop,
+        ).pack(side=tk.LEFT, padx=4)
+        ttk.Button(
+            p_btns,
+            text="🖌️ Send Selected to Clip Studio (PNG)",
             style="Action.TButton",
             command=self.open_selected_pdf_in_clip_studio,
-        ).pack(side=tk.LEFT, padx=6)
+        ).pack(side=tk.LEFT, padx=4)
         ttk.Button(
             p_btns,
             text="📖 Register Built-In Reader in Windows Right-Click Menu",
@@ -1343,6 +1395,8 @@ class PDFConverterApp:
             self.reader_book_cb["values"] = labels
         if hasattr(self, "editor_book_cb"):
             self.editor_book_cb["values"] = labels
+        if hasattr(self, "editor_book2_cb"):
+            self.editor_book2_cb["values"] = labels
 
     def load_book_in_reader_tab(self, book_path: Path, switch_tab: bool = True):
         """Loads a PDF, comic archive, or scan folder directly into the embedded 📖 Comic Reader tab."""
@@ -1374,7 +1428,7 @@ class PDFConverterApp:
         self.log(f"📖 Opened '{book_path.name}' in Comic Reader tab.")
 
     def load_book_in_editor_tab(self, book_path: Path, switch_tab: bool = True):
-        """Loads a PDF or scan folder directly into the embedded ✏️ Page Editor tab."""
+        """Loads a PDF or scan folder directly into the Left pane of the embedded ✏️ Page Editor tab."""
         book_path = Path(book_path)
         if not book_path.exists():
             messagebox.showwarning("File Not Found", f"Path does not exist:\n{book_path}")
@@ -1407,7 +1461,7 @@ class PDFConverterApp:
 
         from book_editor import BookEditorPanel
         self.embedded_editor_panel = BookEditorPanel(
-            self.editor_host_frame,
+            self.editor_left_pane,
             book_path,
             dark_mode=self.dark_mode,
             on_save_callback=lambda _saved: self.scan_books(),
@@ -1415,6 +1469,101 @@ class PDFConverterApp:
         self.embedded_editor_panel.pack(fill=tk.BOTH, expand=True)
         self.editor_book_var.set(str(book_path))
         self.log(f"✏️ Opened '{book_path.name}' in Page Editor tab.")
+
+    def _ensure_split_editor_visible(self):
+        if not self.editor_split_active:
+            self.editor_split_active = True
+            self.editor_split_bar.pack(fill=tk.X, pady=(0, 6), before=self.editor_host_frame)
+            if str(self.editor_right_pane) not in self.editor_paned.panes():
+                self.editor_paned.add(self.editor_right_pane, weight=1)
+            self.btn_split_editor.configure(text="✕ Close Split View")
+
+    def toggle_split_editor_view(self):
+        if self.editor_split_active:
+            self.close_split_editor_view()
+        else:
+            self._ensure_split_editor_visible()
+            if self.embedded_editor_panel_right is None:
+                # Auto-pick next available PDF if user hasn't loaded a 2nd PDF yet
+                left_src = self.embedded_editor_panel.book_source.resolve() if self.embedded_editor_panel else None
+                for d in self.pdf_items_data:
+                    cand = Path(d["iid"])
+                    if cand.exists() and (left_src is None or cand.resolve() != left_src):
+                        self.load_second_book_in_split_editor(cand, switch_tab=False)
+                        return
+
+    def close_split_editor_view(self):
+        if self.embedded_editor_panel_right is not None:
+            if getattr(self.embedded_editor_panel_right, "is_modified", False):
+                ans = messagebox.askyesnocancel(
+                    "Unsaved Page Edits (2nd PDF)",
+                    f"Save changes to '{self.embedded_editor_panel_right.book_source.name}' before closing Split View?",
+                    parent=self.root,
+                )
+                if ans is None:
+                    return
+                if ans is True:
+                    self.embedded_editor_panel_right.save_pdf()
+                    return
+            try:
+                self.embedded_editor_panel_right._stop_autoscroll()
+                self.embedded_editor_panel_right.destroy()
+            except Exception:
+                pass
+            self.embedded_editor_panel_right = None
+
+        if self.editor_right_empty_lbl.winfo_exists():
+            self.editor_right_empty_lbl.pack(fill=tk.BOTH, expand=True)
+        if str(self.editor_right_pane) in self.editor_paned.panes():
+            self.editor_paned.forget(self.editor_right_pane)
+        self.editor_split_bar.pack_forget()
+        self.editor_split_active = False
+        self.btn_split_editor.configure(text="📖⇄📖 Split View (2nd PDF)")
+
+    def load_second_book_in_split_editor(self, book_path: Path, switch_tab: bool = True):
+        """Loads a 2nd PDF or scan folder into the Right pane of Split View for direct cross-PDF drag & drop."""
+        book_path = Path(book_path)
+        if not book_path.exists():
+            messagebox.showwarning("File Not Found", f"Path does not exist:\n{book_path}")
+            return
+
+        if switch_tab:
+            self.program_notebook.select(self.tab_editor)
+
+        self._ensure_split_editor_visible()
+
+        if self.embedded_editor_panel_right is not None:
+            if getattr(self.embedded_editor_panel_right, "is_modified", False):
+                ans = messagebox.askyesnocancel(
+                    "Unsaved Page Edits (2nd PDF)",
+                    f"Save changes to '{self.embedded_editor_panel_right.book_source.name}' before switching 2nd book?",
+                    parent=self.root,
+                )
+                if ans is None:
+                    return
+                if ans is True:
+                    self.embedded_editor_panel_right.save_pdf()
+                    return
+            try:
+                self.embedded_editor_panel_right._stop_autoscroll()
+                self.embedded_editor_panel_right.destroy()
+            except Exception:
+                pass
+            self.embedded_editor_panel_right = None
+
+        if self.editor_right_empty_lbl.winfo_exists():
+            self.editor_right_empty_lbl.pack_forget()
+
+        from book_editor import BookEditorPanel
+        self.embedded_editor_panel_right = BookEditorPanel(
+            self.editor_right_pane,
+            book_path,
+            dark_mode=self.dark_mode,
+            on_save_callback=lambda _saved: self.scan_books(),
+        )
+        self.embedded_editor_panel_right.pack(fill=tk.BOTH, expand=True)
+        self.editor_book2_var.set(str(book_path))
+        self.log(f"📖⇄📖 Opened '{book_path.name}' in Right Split Editor — drag pages freely between Left & Right PDFs!")
 
     def _on_reader_combo_chosen(self):
         val = self.reader_book_var.get()
@@ -1427,6 +1576,12 @@ class PDFConverterApp:
         p = getattr(self, "_combo_path_map", {}).get(val)
         if p and p.exists():
             self.load_book_in_editor_tab(p, switch_tab=False)
+
+    def _on_editor2_combo_chosen(self):
+        val = self.editor_book2_var.get()
+        p = getattr(self, "_combo_path_map", {}).get(val)
+        if p and p.exists():
+            self.load_second_book_in_split_editor(p, switch_tab=False)
 
     def _browse_book_for_reader(self):
         f = filedialog.askopenfilename(
@@ -1472,6 +1627,21 @@ class PDFConverterApp:
         d = filedialog.askdirectory(parent=self.root, initialdir=self.current_dir, title="Select Image Folder to Rearrange")
         if d:
             self.load_book_in_editor_tab(Path(d), switch_tab=False)
+
+    def _browse_pdf_for_split_editor(self):
+        f = filedialog.askopenfilename(
+            parent=self.root,
+            initialdir=self.current_dir,
+            title="Select 2nd PDF to Open Side-by-Side",
+            filetypes=[("PDF Documents", "*.pdf"), ("All Files", "*.*")],
+        )
+        if f:
+            self.load_second_book_in_split_editor(Path(f), switch_tab=False)
+
+    def _browse_folder_for_split_editor(self):
+        d = filedialog.askdirectory(parent=self.root, initialdir=self.current_dir, title="Select 2nd Image Folder to Open Side-by-Side")
+        if d:
+            self.load_second_book_in_split_editor(Path(d), switch_tab=False)
 
     def _popout_current_editor_book(self):
         target = self.embedded_editor_panel.book_source if self.embedded_editor_panel else None
@@ -2783,6 +2953,8 @@ class PDFConverterApp:
             self.program_notebook.select(self.tab_editor)
             return
         self.load_book_in_editor_tab(Path(sel[0]), switch_tab=True)
+        if len(sel) >= 2 and Path(sel[1]).exists():
+            self.load_second_book_in_split_editor(Path(sel[1]), switch_tab=False)
 
     def open_selected_pdf_in_editor(self):
         sel = self.pdf_tree.selection()
@@ -2790,6 +2962,38 @@ class PDFConverterApp:
             self.program_notebook.select(self.tab_editor)
             return
         self.load_book_in_editor_tab(Path(sel[0]), switch_tab=True)
+        if len(sel) >= 2 and Path(sel[1]).exists():
+            self.load_second_book_in_split_editor(Path(sel[1]), switch_tab=False)
+
+    def open_selected_pdf_in_split_editor(self):
+        sel = self.pdf_tree.selection()
+        if not sel:
+            self.program_notebook.select(self.tab_editor)
+            self.toggle_split_editor_view()
+            return
+        if self.embedded_editor_panel is None and len(sel) >= 2:
+            self.load_book_in_editor_tab(Path(sel[0]), switch_tab=True)
+            self.load_second_book_in_split_editor(Path(sel[1]), switch_tab=False)
+        elif self.embedded_editor_panel is None:
+            self.load_book_in_editor_tab(Path(sel[0]), switch_tab=True)
+            self._ensure_split_editor_visible()
+        else:
+            self.load_second_book_in_split_editor(Path(sel[0]), switch_tab=True)
+
+    def open_selected_folder_in_split_editor(self):
+        sel = self.folder_tree.selection()
+        if not sel:
+            self.program_notebook.select(self.tab_editor)
+            self.toggle_split_editor_view()
+            return
+        if self.embedded_editor_panel is None and len(sel) >= 2:
+            self.load_book_in_editor_tab(Path(sel[0]), switch_tab=True)
+            self.load_second_book_in_split_editor(Path(sel[1]), switch_tab=False)
+        elif self.embedded_editor_panel is None:
+            self.load_book_in_editor_tab(Path(sel[0]), switch_tab=True)
+            self._ensure_split_editor_visible()
+        else:
+            self.load_second_book_in_split_editor(Path(sel[0]), switch_tab=True)
 
     def register_windows_reader(self):
         reg_script = SCRIPT_DIR / "register_windows_reader.bat"
@@ -2835,33 +3039,142 @@ class PDFConverterApp:
         else:
             messagebox.showinfo("Aseprite Not Found", "Could not auto-detect Aseprite.exe on this PC.")
 
+    def _export_files_or_pdf_pages_as_pngs(self, source_files: list[Path], app_label: str) -> list[Path]:
+        """Converts any selected image files (JPG, WEBP, BMP, TIFF, PNG) or PDF page ranges into lossless 300 DPI PNGs."""
+        out_paths: list[Path] = []
+        for idx, fp in enumerate(source_files, 1):
+            if not fp.exists():
+                continue
+            if fp.is_dir():
+                imgs = folder_to_pdf.get_image_files_in_folder(fp)
+                if imgs:
+                    out_paths.append(dnd_helper.export_page_as_png(imgs[0], page_number=1, book_title=fp.name))
+                continue
+            ext = fp.suffix.lower()
+            if ext in (".ase", ".aseprite") and app_label == "Aseprite":
+                out_paths.append(fp)
+            elif ext == ".pdf":
+                total_p = max(1, translator.get_pdf_page_count(fp))
+                spec = "1"
+                if total_p > 1:
+                    asked = simpledialog.askstring(
+                        f"Export PDF Pages as PNG to {app_label}",
+                        f"'{fp.name}' has {total_p} pages.\nEnter page or range to export as lossless PNG (e.g. 1, 1-4, 1,3,5):",
+                        initialvalue="1",
+                        parent=self.root,
+                    )
+                    if not asked:
+                        continue
+                    spec = asked
+                for p_i in self._parse_page_spec(spec, total_p):
+                    out_paths.append(dnd_helper.export_page_as_png((fp, p_i), page_number=p_i + 1, book_title=fp.stem, dpi=300))
+            elif ext in folder_to_pdf.IMAGE_EXTENSIONS or ext in (".gif", ".tif", ".tiff"):
+                out_paths.append(dnd_helper.export_page_as_png(fp, page_number=idx, book_title=fp.stem))
+        return out_paths
+
+    def import_any_images_to_photoshop(self):
+        files = filedialog.askopenfilenames(
+            parent=self.root,
+            initialdir=self.current_dir,
+            title="Select Image(s) or PDF to Convert to PNG & Open in Photoshop",
+            filetypes=[
+                ("Images & PDFs", "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.pdf"),
+                ("All Files", "*.*"),
+            ],
+        )
+        if files:
+            png_paths = self._export_files_or_pdf_pages_as_pngs([Path(f) for f in files], "Photoshop")
+            if png_paths:
+                ok, msg = dnd_helper.open_images_in_photoshop(png_paths)
+                self.log(f"🎨 {msg}")
+                if not ok:
+                    messagebox.showinfo("Photoshop PNG Export", msg, parent=self.root)
+
     def open_selected_pdf_in_photoshop(self):
-        sel = self.pdf_tree.selection()
+        tab_idx = self.left_notebook.index(self.left_notebook.select())
+        sel = self.pdf_tree.selection() if tab_idx == 1 else (self.pdf_tree.selection() or self.folder_tree.selection())
         if not sel:
-            f = filedialog.askopenfilename(parent=self.root, initialdir=self.current_dir, filetypes=[("PDF", "*.pdf")])
-            if not f:
-                return
-            p = Path(f)
-        else:
-            p = Path(sel[0])
-        if p.exists():
-            temp_pdf = dnd_helper.export_page_as_single_pdf((p, 0), page_number=1, book_title=p.stem)
-            dnd_helper.open_pdf_in_photoshop(temp_pdf)
-            self.log(f"🎨 Exported Page 1 of '{p.name}' to Photoshop.")
+            self.import_any_images_to_photoshop()
+            return
+        p = Path(sel[0])
+        if p.is_dir():
+            self.open_selected_folder_in_photoshop()
+            return
+        png_paths = self._export_files_or_pdf_pages_as_pngs([p], "Photoshop")
+        if png_paths:
+            ok, msg = dnd_helper.open_images_in_photoshop(png_paths)
+            self.log(f"🎨 {msg}")
+            if not ok:
+                messagebox.showinfo("Photoshop PNG Export", msg, parent=self.root)
+
+    def open_selected_folder_in_photoshop(self):
+        sel = self.folder_tree.selection()
+        if not sel:
+            self.import_any_images_to_photoshop()
+            return
+        p = Path(sel[0])
+        if p.is_dir():
+            files = filedialog.askopenfilenames(
+                parent=self.root,
+                initialdir=p,
+                title=f"Select Scan Image(s) from '{p.name}' to Convert to PNG for Photoshop",
+                filetypes=[("Image Files", "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.tif;*.tiff"), ("All Files", "*.*")],
+            )
+            if files:
+                png_paths = self._export_files_or_pdf_pages_as_pngs([Path(f) for f in files], "Photoshop")
+                if png_paths:
+                    ok, msg = dnd_helper.open_images_in_photoshop(png_paths)
+                    self.log(f"🎨 {msg}")
+                    if not ok:
+                        messagebox.showinfo("Photoshop PNG Export", msg, parent=self.root)
+        elif p.is_file():
+            self.load_book_in_reader_tab(p, switch_tab=True)
 
     def open_selected_pdf_in_clip_studio(self):
-        sel = self.pdf_tree.selection()
+        tab_idx = self.left_notebook.index(self.left_notebook.select())
+        sel = self.pdf_tree.selection() if tab_idx == 1 else (self.pdf_tree.selection() or self.folder_tree.selection())
         if not sel:
-            f = filedialog.askopenfilename(parent=self.root, initialdir=self.current_dir, filetypes=[("PDF", "*.pdf")])
-            if not f:
+            files = filedialog.askopenfilenames(
+                parent=self.root,
+                initialdir=self.current_dir,
+                title="Select Image(s) or PDF to Convert to PNG & Open in Clip Studio Paint",
+                filetypes=[("Images & PDFs", "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.pdf"), ("All Files", "*.*")],
+            )
+            if not files:
                 return
-            p = Path(f)
+            png_paths = self._export_files_or_pdf_pages_as_pngs([Path(f) for f in files], "Clip Studio Paint")
         else:
             p = Path(sel[0])
-        if p.exists():
-            temp_pdf = dnd_helper.export_page_as_single_pdf((p, 0), page_number=1, book_title=p.stem)
-            dnd_helper.open_pdf_in_clip_studio(temp_pdf)
-            self.log(f"🖌️ Exported Page 1 of '{p.name}' to Clip Studio Paint.")
+            if p.is_dir():
+                self.open_selected_folder_in_clip_studio()
+                return
+            png_paths = self._export_files_or_pdf_pages_as_pngs([p], "Clip Studio Paint")
+
+        if png_paths:
+            ok, msg = dnd_helper.open_images_in_clip_studio(png_paths)
+            self.log(f"🖌️ {msg}")
+            if not ok:
+                messagebox.showinfo("Clip Studio PNG Export", msg, parent=self.root)
+
+    def open_selected_folder_in_clip_studio(self):
+        sel = self.folder_tree.selection()
+        if not sel:
+            return
+        p = Path(sel[0])
+        if p.is_dir():
+            files = filedialog.askopenfilenames(
+                parent=self.root,
+                initialdir=p,
+                title=f"Select Scan Image(s) from '{p.name}' to Convert to PNG for Clip Studio Paint",
+                filetypes=[("Image Files", "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.tif;*.tiff"), ("All Files", "*.*")],
+            )
+            if files:
+                png_paths = self._export_files_or_pdf_pages_as_pngs([Path(f) for f in files], "Clip Studio Paint")
+                if png_paths:
+                    ok, msg = dnd_helper.open_images_in_clip_studio(png_paths)
+                    self.log(f"🖌️ {msg}")
+                    if not ok:
+                        messagebox.showinfo("Clip Studio PNG Export", msg, parent=self.root)
 
     @staticmethod
     def _parse_page_spec(spec: str, max_pages: int) -> list[int]:
@@ -3013,8 +3326,11 @@ class PDFConverterApp:
         menu.add_separator()
         menu.add_command(label="📖 Read in Comic Reader Tab", command=self.open_selected_folder_in_reader)
         menu.add_command(label="✏️ Rearrange Pages in Editor Tab", command=self.open_selected_folder_in_editor)
+        menu.add_command(label="📖⇄📖 Open as 2nd Book in Split Editor", command=self.open_selected_folder_in_split_editor)
         menu.add_command(label="🧩 Open in Sprite & Anatomy Studio", command=lambda p=Path(iid): self.open_sprite_anatomy_studio(p))
-        menu.add_command(label="👾 Import Image(s) to Aseprite...", command=self.open_selected_folder_in_aseprite)
+        menu.add_command(label="🎨 Open Image(s) in Photoshop (PNG)...", command=self.open_selected_folder_in_photoshop)
+        menu.add_command(label="🖌️ Open Image(s) in Clip Studio Paint (PNG)...", command=self.open_selected_folder_in_clip_studio)
+        menu.add_command(label="👾 Import Image(s) to Aseprite (PNG)...", command=self.open_selected_folder_in_aseprite)
         menu.add_separator()
         folder_p = Path(iid)
         if folder_p.is_dir():
@@ -3040,12 +3356,14 @@ class PDFConverterApp:
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label="📖 Read in Comic Reader Tab", command=self.open_selected_pdf_in_reader)
         menu.add_command(label="✏️ Rearrange Pages in Editor Tab", command=self.open_selected_pdf_in_editor)
+        menu.add_command(label="📖⇄📖 Open as 2nd PDF in Split Editor (Drag Pages Across PDFs)", command=self.open_selected_pdf_in_split_editor)
         menu.add_command(label="🌐 Send to Translator Tab", command=self.send_selected_pdfs_to_translator)
         menu.add_command(label="✨ Upgrade to 300 DPI PDF", command=self.start_pdf_high_dpi_rerender)
         menu.add_separator()
         menu.add_command(label="🧩 Open in Sprite & Anatomy Studio", command=lambda p=Path(iid): self.open_sprite_anatomy_studio(p))
+        menu.add_command(label="🎨 Open Page(s) in Photoshop (PNG)...", command=self.open_selected_pdf_in_photoshop)
+        menu.add_command(label="🖌️ Open Page(s) in Clip Studio Paint (PNG)...", command=self.open_selected_pdf_in_clip_studio)
         menu.add_command(label="👾 Import Page(s) to Aseprite (PNG)...", command=self.open_selected_pdf_in_aseprite)
-        menu.add_command(label="🎨 Open Page 1 in Photoshop (PDF)", command=self.open_selected_pdf_in_photoshop)
         menu.add_separator()
         menu.add_command(label="📁 Move Selected to Subfolder...", command=self.move_selected_to_subfolder)
         menu.add_command(label="📂 Show in File Explorer", command=lambda p=Path(iid): os.startfile(p.parent))
@@ -3056,10 +3374,18 @@ class PDFConverterApp:
         """Routes dropped files intelligently based on file type and active program tab."""
         current_prog = self.program_notebook.select()
 
-        # If Page Editor tab is active and has an open book, route dropped images/PDFs to insert pages!
-        if current_prog == str(self.tab_editor) and self.embedded_editor_panel is not None:
-            self.embedded_editor_panel.on_files_dropped(file_paths)
-            return
+        # If Page Editor tab is active and has an open book, route dropped images/PDFs to the hovered PDF pane!
+        if current_prog == str(self.tab_editor):
+            from book_editor import find_editor_at_screen_pos
+            px, py = self.root.winfo_pointerxy()
+            target_ed = (
+                find_editor_at_screen_pos(self.root, px, py)
+                or self.embedded_editor_panel
+                or self.embedded_editor_panel_right
+            )
+            if target_ed is not None:
+                target_ed.on_files_dropped(file_paths)
+                return
 
         added_pdfs = []
         dropped_arcs = []

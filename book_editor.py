@@ -3,13 +3,17 @@
 Book Editor & Visual Page Rearranger for Artbook & Comic PDF Converter.
 
 Key Features:
-1. Visual Page Grid: Scrollable gallery of page thumbnails with [★ COVER] badge.
-2. Drag & Reorder: Drag pages within the grid or use 'Set as Cover', 'Move Left', 'Move Right'.
-3. Inbound Drag-and-Drop Photos: Drag images from Windows File Explorer directly onto the grid
-   to insert them into the PDF at any position.
+1. Visual Page Grid: Scrollable gallery of page thumbnails with [★ COVER] & [🔚 BACK COVER] badges.
+2. Drag & Reorder + Cross-PDF Drag & Drop:
+   - Drag single or multi-selected pages within a PDF to reorder.
+   - Drag pages directly from one open PDF Editor into another PDF Editor (side-by-side Split View
+     or across separate BookEditor windows) with live insertion-slot preview & edge auto-scroll.
+   - Drag pages outside any PDF window straight into Adobe Photoshop, Clip Studio Paint, Aseprite,
+     File Explorer, or another app instance as lossless 300 DPI PNG files.
+3. Inbound Drag-and-Drop Photos & PDFs: Drop images or PDFs at the exact hovered card slot.
 4. Smooth Page Upscaling: Enhance blurry pages 2x smoothly in-place before compiling.
-5. External Creative App Integration: One-click import of selected page(s) into Aseprite (PNG),
-   Adobe Photoshop (PDF), or Clip Studio Paint (PDF).
+5. Photo Software PNG Integration: One-click export & launch of selected page(s) as lossless 300 DPI
+   PNGs into Adobe Photoshop, Clip Studio Paint, or Aseprite.
 6. Atomic Crash-Safe Saving: Uses pypdfium2 and img2pdf via atomic temp replacement.
 """
 
@@ -50,7 +54,64 @@ except ImportError:
     img2pdf = None
 
 
-SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".gif"}
+SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".tif", ".gif"}
+
+# Global registry of live BookEditor instances in the current process for direct cross-PDF drag-and-drop
+_ACTIVE_EDITORS: List["_BookEditorBase"] = []
+# Tracks the editor currently originating an outbound Windows OLE file drag to prevent accidental self-drop
+_ACTIVE_EXTERNAL_DRAG_SOURCE: Optional["_BookEditorBase"] = None
+
+
+def get_active_editors() -> List["_BookEditorBase"]:
+    """Returns all currently alive BookEditor panels and windows."""
+    alive: List[_BookEditorBase] = []
+    for ed in list(_ACTIVE_EDITORS):
+        try:
+            if not ed._closed and ed.winfo_exists():
+                alive.append(ed)
+            else:
+                _ACTIVE_EDITORS.remove(ed)
+        except Exception:
+            try:
+                _ACTIVE_EDITORS.remove(ed)
+            except ValueError:
+                pass
+    return alive
+
+
+def find_editor_at_screen_pos(root_widget: tk.Misc, x_root: int, y_root: int) -> Optional["_BookEditorBase"]:
+    """
+    Finds which active BookEditor instance is visibly under screen coordinates (x_root, y_root),
+    respecting window Z-order via winfo_containing first, with canvas bounds fallback.
+    """
+    editors = get_active_editors()
+    if not editors:
+        return None
+
+    try:
+        hit = root_widget.winfo_containing(x_root, y_root)
+        w = hit
+        while w is not None:
+            if isinstance(w, _BookEditorBase) and w in editors:
+                return w
+            w = getattr(w, "master", None)
+    except Exception:
+        pass
+
+    for ed in reversed(editors):
+        try:
+            cv = ed.canvas
+            if not cv.winfo_exists() or not cv.winfo_viewable():
+                continue
+            cx = cv.winfo_rootx()
+            cy = cv.winfo_rooty()
+            cw = cv.winfo_width()
+            ch = cv.winfo_height()
+            if cx <= x_root <= cx + cw and cy <= y_root <= cy + ch:
+                return ed
+        except Exception:
+            continue
+    return None
 
 
 def _natural_key(s: str):
@@ -86,6 +147,7 @@ def _atomic_replace_file(src_tmp: Path, dst_pdf: Path):
 
 class PageItem:
     """Represents a single page within the book editor."""
+
     def __init__(
         self,
         source_type: str,  # 'pdf_page', 'image_file', 'pil_image'
@@ -116,7 +178,8 @@ class PageItem:
                         scale = min(target_size[0] / max(1, pw), target_size[1] / max(1, ph))
                         bitmap = page.render(scale=scale)
                     else:
-                        bitmap = page.render(scale=2.5)
+                        # 300 DPI equivalent (300 / 72 = 4.1667)
+                        bitmap = page.render(scale=300.0 / 72.0)
                     try:
                         img = bitmap.to_pil()
                     finally:
@@ -139,6 +202,43 @@ class PageItem:
             img = img.rotate(-self.rotation, expand=True)
 
         return img
+
+    def export_to_png(self, book_stem: str, page_num: int, unique_tag: str = "", dpi: int = 300) -> Path:
+        """Exports this page item (respecting rotation and upscaling) to a lossless 300 DPI PNG."""
+        slug = f"{book_stem}_{unique_tag}".strip("_") if unique_tag else book_stem
+        if self.source_type == "pdf_page" and self.rotation == 0 and pdfium:
+            return dnd_helper.export_page_as_png(self.source_data, page_number=page_num, book_title=slug, dpi=dpi)
+        if self.source_type == "image_file" and self.rotation == 0:
+            return dnd_helper.export_page_as_png(self.source_data, page_number=page_num, book_title=slug, dpi=dpi)
+        pil_img = self.get_pil_image()
+        try:
+            return dnd_helper.export_page_as_png(pil_img, page_number=page_num, book_title=slug, dpi=dpi)
+        finally:
+            pil_img.close()
+
+    def clone_as_independent_png_item(self, src_book_stem: str, src_page_num: int) -> "PageItem":
+        """
+        Creates a standalone PageItem backed by a lossless 300 DPI PNG in DRAG_TEMP_DIR
+        so dragging a page from PDF A into PDF B remains completely independent even if
+        PDF A is subsequently reordered, overwritten, or closed.
+        """
+        unique_suffix = f"{int(time.time() * 1000) % 1000000}"
+        png_path = self.export_to_png(src_book_stem, src_page_num, unique_tag=unique_suffix, dpi=300)
+        new_label = f"{src_book_stem} p{src_page_num}"
+        cloned = PageItem(
+            source_type="image_file",
+            source_data=png_path,
+            label=new_label,
+            rotation=0,
+        )
+        cloned.width = self.width
+        cloned.height = self.height
+        if self.thumbnail_image is not None:
+            thumb = self.thumbnail_image.copy()
+            if self.rotation != 0:
+                thumb = thumb.rotate(-self.rotation, expand=True)
+            cloned.thumbnail_image = thumb
+        return cloned
 
 
 class _BookEditorBase:
@@ -171,13 +271,16 @@ class _BookEditorBase:
         self._is_loading = False
         self._closed = False
 
-        # Drag & auto-scroll state within grid
+        # Drag & auto-scroll state (intra-PDF, cross-PDF, and external OLE PNG drag-out)
         self.dragged_card_index: Optional[int] = None
         self._collapse_selection_on_click: Optional[int] = None
         self.drag_start_x = 0
         self.drag_start_y = 0
         self._drag_mouse_xy: Tuple[int, int] = (0, 0)
+        self._drag_screen_xy: Tuple[int, int] = (0, 0)
         self.is_dragging = False
+        self._hover_target_editor: Optional["_BookEditorBase"] = None
+        self._external_drag_triggered = False
         self._is_marquee_selecting = False
         self._marquee_origin_canvas: Tuple[float, float] = (0.0, 0.0)
         self._marquee_base_selection: set[int] = set()
@@ -186,10 +289,13 @@ class _BookEditorBase:
 
         self.card_bounds: List[Tuple[int, int, int, int]] = []
 
+        if self not in _ACTIVE_EDITORS:
+            _ACTIVE_EDITORS.append(self)
+
         if not self._is_embedded_panel:
             self.title(f"Visual Page Rearranger & Cover Editor - {self.book_source.name}")
             self.geometry("1160x760")
-            self.minsize(880, 550)
+            self.minsize(820, 520)
 
         self._setup_theme()
         self._build_ui()
@@ -198,6 +304,16 @@ class _BookEditorBase:
         if not self._is_embedded_panel:
             dnd_helper.register_drop_target(self, self.on_files_dropped)
             self.protocol("WM_DELETE_WINDOW", self._on_close)
+        else:
+            # Also register embedded panel directly so drops in Split View target the exact hovered PDF pane
+            self.after(60, self._register_embedded_drop_target)
+
+    def _register_embedded_drop_target(self):
+        if not self._closed and self.winfo_exists() and hasattr(self, "canvas"):
+            try:
+                dnd_helper.register_drop_target(self.canvas, self.on_files_dropped)
+            except Exception:
+                pass
 
     def _setup_theme(self):
         if self.dark_mode:
@@ -225,7 +341,7 @@ class _BookEditorBase:
 
     def _build_ui(self):
         # 1. Top Control Bar
-        top_bar = tk.Frame(self, bg=self.bg_color, pady=8, padx=12)
+        top_bar = tk.Frame(self, bg=self.bg_color, pady=7, padx=10)
         top_bar.pack(side=tk.TOP, fill=tk.X)
 
         title_frame = tk.Frame(top_bar, bg=self.bg_color)
@@ -234,7 +350,7 @@ class _BookEditorBase:
         self.lbl_title = tk.Label(
             title_frame,
             text=f"Editing: {self.book_source.name}",
-            font=("Segoe UI", 12, "bold"),
+            font=("Segoe UI", 11, "bold"),
             bg=self.bg_color,
             fg=self.text_color,
             anchor="w",
@@ -243,8 +359,8 @@ class _BookEditorBase:
 
         self.lbl_status = tk.Label(
             title_frame,
-            text="Tip: Drag & drop photos from Explorer onto this window to add them. Right-click a card for Aseprite/Photoshop.",
-            font=("Segoe UI", 9),
+            text="Tip: Drag pages between open PDFs to copy pages across books, or drag out into Photoshop/CSP as lossless PNG!",
+            font=("Segoe UI", 8),
             bg=self.bg_color,
             fg=self.text_muted,
             anchor="w",
@@ -258,15 +374,15 @@ class _BookEditorBase:
             btn_box,
             text="💾 Save / Compile PDF",
             command=self.save_pdf,
-            font=("Segoe UI", 10, "bold"),
+            font=("Segoe UI", 9, "bold"),
             bg="#2ea44f" if self.dark_mode else "#1f883d",
             fg="white",
             relief=tk.FLAT,
-            padx=12,
+            padx=10,
             pady=4,
             cursor="hand2",
         )
-        self.btn_save.pack(side=tk.RIGHT, padx=4)
+        self.btn_save.pack(side=tk.RIGHT, padx=3)
 
         self.btn_save_as = tk.Button(
             btn_box,
@@ -280,49 +396,64 @@ class _BookEditorBase:
             pady=4,
             cursor="hand2",
         )
-        self.btn_save_as.pack(side=tk.RIGHT, padx=4)
+        self.btn_save_as.pack(side=tk.RIGHT, padx=3)
+
+        if not self._is_embedded_panel:
+            self.btn_open_second = tk.Button(
+                btn_box,
+                text="📖⇄📖 Open 2nd PDF...",
+                command=self.open_second_pdf_window,
+                font=("Segoe UI", 9, "bold"),
+                bg="#0284c7",
+                fg="white",
+                relief=tk.FLAT,
+                padx=9,
+                pady=4,
+                cursor="hand2",
+            )
+            self.btn_open_second.pack(side=tk.RIGHT, padx=4)
 
         # 2. Page Manipulation Toolbar
-        tool_bar = tk.Frame(self, bg=self.card_bg, pady=6, padx=10, bd=1, relief=tk.SOLID)
+        tool_bar = tk.Frame(self, bg=self.card_bg, pady=5, padx=8, bd=1, relief=tk.SOLID)
         tool_bar.pack(side=tk.TOP, fill=tk.X)
 
         self.btn_cover = tk.Button(
             tool_bar,
-            text="⭐ Set as Cover",
+            text="⭐ Cover",
             command=self.set_selected_as_cover,
             font=("Segoe UI", 9, "bold"),
             bg="#b8860b",
             fg="white",
             relief=tk.FLAT,
-            padx=9,
+            padx=7,
             pady=3,
             cursor="hand2",
         )
-        self.btn_cover.pack(side=tk.LEFT, padx=3)
+        self.btn_cover.pack(side=tk.LEFT, padx=2)
 
         self.btn_back_cover = tk.Button(
             tool_bar,
-            text="🔚 Set as Back Cover",
+            text="🔚 Back Cover",
             command=self.set_selected_as_back_cover,
             font=("Segoe UI", 9, "bold"),
             bg="#0f766e",
             fg="white",
             relief=tk.FLAT,
-            padx=9,
+            padx=7,
             pady=3,
             cursor="hand2",
         )
-        self.btn_back_cover.pack(side=tk.LEFT, padx=3)
+        self.btn_back_cover.pack(side=tk.LEFT, padx=2)
 
         self.btn_move_left = tk.Button(
             tool_bar,
-            text="◀ Left",
+            text="◀",
             command=lambda: self.move_selected(-1),
-            font=("Segoe UI", 9),
+            font=("Segoe UI", 9, "bold"),
             bg="#3a3d41" if self.dark_mode else "#e0e0e0",
             fg=self.text_color,
             relief=tk.FLAT,
-            padx=7,
+            padx=6,
             pady=3,
             cursor="hand2",
         )
@@ -330,13 +461,13 @@ class _BookEditorBase:
 
         self.btn_move_right = tk.Button(
             tool_bar,
-            text="▶ Right",
+            text="▶",
             command=lambda: self.move_selected(1),
-            font=("Segoe UI", 9),
+            font=("Segoe UI", 9, "bold"),
             bg="#3a3d41" if self.dark_mode else "#e0e0e0",
             fg=self.text_color,
             relief=tk.FLAT,
-            padx=7,
+            padx=6,
             pady=3,
             cursor="hand2",
         )
@@ -344,27 +475,27 @@ class _BookEditorBase:
 
         self.btn_add_photos = tk.Button(
             tool_bar,
-            text="➕ Add Pages...",
+            text="➕ Add Images / PDF...",
             command=self.prompt_add_photos,
             font=("Segoe UI", 9, "bold"),
             bg=self.accent_color,
             fg="white",
             relief=tk.FLAT,
-            padx=9,
+            padx=8,
             pady=3,
             cursor="hand2",
         )
-        self.btn_add_photos.pack(side=tk.LEFT, padx=4)
+        self.btn_add_photos.pack(side=tk.LEFT, padx=3)
 
         self.btn_rotate = tk.Button(
             tool_bar,
-            text="🔄 Rotate 90°",
+            text="🔄 90°",
             command=self.rotate_selected,
             font=("Segoe UI", 9),
             bg="#3a3d41" if self.dark_mode else "#e0e0e0",
             fg=self.text_color,
             relief=tk.FLAT,
-            padx=7,
+            padx=6,
             pady=3,
             cursor="hand2",
         )
@@ -372,17 +503,17 @@ class _BookEditorBase:
 
         self.btn_upscale = tk.Button(
             tool_bar,
-            text="✨ Smooth Upscale 2x",
+            text="✨ Upscale 2x",
             command=self.upscale_selected_pages,
             font=("Segoe UI", 9, "bold"),
             bg="#6f42c1" if self.dark_mode else "#8250df",
             fg="white",
             relief=tk.FLAT,
-            padx=8,
+            padx=7,
             pady=3,
             cursor="hand2",
         )
-        self.btn_upscale.pack(side=tk.LEFT, padx=3)
+        self.btn_upscale.pack(side=tk.LEFT, padx=2)
 
         self.btn_delete = tk.Button(
             tool_bar,
@@ -392,19 +523,19 @@ class _BookEditorBase:
             bg="#b32d2e" if self.dark_mode else "#d1242f",
             fg="white",
             relief=tk.FLAT,
-            padx=7,
+            padx=6,
             pady=3,
             cursor="hand2",
         )
         self.btn_delete.pack(side=tk.LEFT, padx=2)
 
-        # Creative App Integration on Right (Aseprite, Photoshop, Clip Studio)
+        # Creative App Integration on Right (Lossless PNG output for Photoshop, Clip Studio & Aseprite)
         ps_box = tk.Frame(tool_bar, bg=self.card_bg)
         ps_box.pack(side=tk.RIGHT)
 
         self.btn_photoshop = tk.Button(
             ps_box,
-            text="🎨 Photoshop (PDF)",
+            text="🎨 Photoshop (PNG)",
             command=self.open_selected_in_photoshop,
             font=("Segoe UI", 9, "bold"),
             bg="#001e36" if self.dark_mode else "#31a8ff",
@@ -414,11 +545,11 @@ class _BookEditorBase:
             pady=3,
             cursor="hand2",
         )
-        self.btn_photoshop.pack(side=tk.RIGHT, padx=3)
+        self.btn_photoshop.pack(side=tk.RIGHT, padx=2)
 
         self.btn_csp = tk.Button(
             ps_box,
-            text="🖌️ Clip Studio",
+            text="🖌️ Clip Studio (PNG)",
             command=self.open_selected_in_clip_studio,
             font=("Segoe UI", 9),
             bg="#3a3d41" if self.dark_mode else "#e0e0e0",
@@ -428,25 +559,25 @@ class _BookEditorBase:
             pady=3,
             cursor="hand2",
         )
-        self.btn_csp.pack(side=tk.RIGHT, padx=3)
+        self.btn_csp.pack(side=tk.RIGHT, padx=2)
 
         self.btn_aseprite = tk.Button(
             ps_box,
-            text="👾 Import to Aseprite",
+            text="👾 Aseprite (PNG)",
             command=self.open_selected_in_aseprite,
             font=("Segoe UI", 9, "bold"),
             bg="#5c3d6e" if self.dark_mode else "#7d5295",
             fg="#ffffff",
             relief=tk.FLAT,
-            padx=9,
+            padx=8,
             pady=3,
             cursor="hand2",
         )
-        self.btn_aseprite.pack(side=tk.RIGHT, padx=3)
+        self.btn_aseprite.pack(side=tk.RIGHT, padx=2)
 
         # 3. Central Canvas with Scrollbar for Thumbnail Grid
         canvas_frame = tk.Frame(self, bg=self.bg_color)
-        canvas_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=8, pady=8)
+        canvas_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=6, pady=6)
 
         self.canvas = tk.Canvas(
             canvas_frame,
@@ -461,7 +592,7 @@ class _BookEditorBase:
         self.v_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        # Canvas event bindings (window-scoped MouseWheel rather than global bind_all)
+        # Canvas event bindings
         self.canvas.bind("<Configure>", self._on_canvas_configure)
         self.canvas.bind("<ButtonPress-1>", self._on_canvas_press)
         self.canvas.bind("<B1-Motion>", self._on_canvas_drag)
@@ -477,6 +608,35 @@ class _BookEditorBase:
         self.bind("<Delete>", lambda e: self.delete_selected())
         self.bind("<Left>", lambda e: self.move_selected(-1))
         self.bind("<Right>", lambda e: self.move_selected(1))
+
+    def open_second_pdf_window(self):
+        """Opens a second PDF or scan folder in a side-by-side BookEditorWindow for cross-PDF drag & drop."""
+        initial_dir = self.book_source.parent if self.book_source.is_file() else self.book_source
+        chosen = filedialog.askopenfilename(
+            parent=self,
+            initialdir=str(initial_dir) if initial_dir.exists() else None,
+            title="Open 2nd PDF to Drag & Drop Pages Between Books",
+            filetypes=[("PDF Documents", "*.pdf"), ("All Files", "*.*")],
+        )
+        if not chosen:
+            return
+        second_win = BookEditorWindow(
+            self.parent,
+            Path(chosen),
+            dark_mode=self.dark_mode,
+            on_save_callback=self.on_save_callback,
+        )
+        # Tile the two windows side-by-side if standalone
+        try:
+            sw = self.winfo_screenwidth()
+            sh = max(600, self.winfo_screenheight() - 70)
+            half_w = max(640, sw // 2 - 12)
+            if not self._is_embedded_panel:
+                self.geometry(f"{half_w}x{sh}+4+10")
+            second_win.geometry(f"{half_w}x{sh}+{half_w + 12}+10")
+            second_win.lift()
+        except Exception:
+            pass
 
     def _on_canvas_configure(self, event):
         if self._resize_after_id:
@@ -539,7 +699,12 @@ class _BookEditorBase:
                         err_msg = str(err)
                         if not self._closed:
                             try:
-                                self.after(0, lambda m=err_msg: messagebox.showerror("Error Loading PDF", m) if self.winfo_exists() else None)
+                                self.after(
+                                    0,
+                                    lambda m=err_msg: messagebox.showerror("Error Loading PDF", m)
+                                    if self.winfo_exists()
+                                    else None,
+                                )
                             except Exception:
                                 pass
             elif self.book_source.is_dir():
@@ -574,8 +739,8 @@ class _BookEditorBase:
                     self.last_selected_index = 0
                 self.lbl_status.config(
                     text=(
-                        f"Loaded {len(self.pages)} pages. Page 1 = COVER, Last Page = BACK COVER. "
-                        "Ctrl/Shift+Click or drag empty space to multi-select, then drag to move together."
+                        f"Loaded {len(self.pages)} pages. Drag cards to reorder, drag onto another open PDF to copy pages across books, "
+                        "or drag out to Photoshop/CSP as lossless PNG."
                     )
                 )
                 self.render_grid()
@@ -604,6 +769,15 @@ class _BookEditorBase:
         start_x = max(10, (canvas_width - (cols * col_width)) // 2)
         row_max_h = self.THUMB_HEIGHT + self.CARD_PAD_Y * 2 + 35
 
+        if not self.pages:
+            self.canvas.create_text(
+                canvas_width // 2,
+                120,
+                text="Drop images or pages from another PDF here",
+                font=("Segoe UI", 11, "bold"),
+                fill=self.text_muted,
+            )
+
         for idx, page in enumerate(self.pages):
             col = idx % cols
             row = idx // cols
@@ -616,8 +790,8 @@ class _BookEditorBase:
             self.card_bounds.append((card_x1 - 5, card_y1 - 5, card_x2 + 5, card_y2 + 5))
 
             is_selected = idx in self.selected_indices
-            is_cover = (idx == 0)
-            is_back_cover = (len(self.pages) > 1 and idx == len(self.pages) - 1)
+            is_cover = idx == 0
+            is_back_cover = len(self.pages) > 1 and idx == len(self.pages) - 1
 
             bg = self.card_selected_bg if is_selected else self.card_bg
             if is_cover:
@@ -631,9 +805,14 @@ class _BookEditorBase:
             border_width = 3 if (is_cover or is_back_cover or is_selected) else 1
 
             self.canvas.create_rectangle(
-                card_x1 - 4, card_y1 - 4, card_x2 + 4, card_y2 + 4,
-                fill=bg, outline=border_color, width=border_width,
-                tags=(f"card_{idx}", "card")
+                card_x1 - 4,
+                card_y1 - 4,
+                card_x2 + 4,
+                card_y2 + 4,
+                fill=bg,
+                outline=border_color,
+                width=border_width,
+                tags=(f"card_{idx}", "card"),
             )
 
             if page.thumbnail_image:
@@ -646,7 +825,13 @@ class _BookEditorBase:
 
                 img_x = card_x1 + (self.THUMB_WIDTH - page.photo_image.width()) // 2
                 img_y = card_y1 + 22 + (self.THUMB_HEIGHT - page.photo_image.height()) // 2
-                self.canvas.create_image(img_x, img_y, anchor=tk.NW, image=page.photo_image, tags=(f"card_{idx}", "card"))
+                self.canvas.create_image(
+                    img_x,
+                    img_y,
+                    anchor=tk.NW,
+                    image=page.photo_image,
+                    tags=(f"card_{idx}", "card"),
+                )
 
             if is_cover:
                 badge_text = "★ COVER (Page 1)"
@@ -659,24 +844,26 @@ class _BookEditorBase:
                 badge_color = self.accent_color if is_selected else self.text_color
 
             self.canvas.create_text(
-                card_x1 + 4, card_y1 + 4,
+                card_x1 + 4,
+                card_y1 + 4,
                 text=badge_text,
                 anchor=tk.NW,
                 font=("Segoe UI", 9, "bold"),
                 fill=badge_color,
-                tags=(f"card_{idx}", "card")
+                tags=(f"card_{idx}", "card"),
             )
 
             lbl_text = page.label if page.label else f"{page.width}x{page.height}"
             if len(lbl_text) > 16:
                 lbl_text = lbl_text[:14] + "…"
             self.canvas.create_text(
-                card_x1 + self.THUMB_WIDTH // 2, card_y2 - 8,
+                card_x1 + self.THUMB_WIDTH // 2,
+                card_y2 - 8,
                 text=lbl_text,
                 anchor=tk.S,
                 font=("Segoe UI", 8),
                 fill=self.text_muted,
-                tags=(f"card_{idx}", "card")
+                tags=(f"card_{idx}", "card"),
             )
 
         total_rows = (len(self.pages) + cols - 1) // cols if self.pages else 1
@@ -701,7 +888,6 @@ class _BookEditorBase:
         cx = self.canvas.canvasx(x)
         cy = self.canvas.canvasy(y)
 
-        # Find closest card by vertical row band first, then horizontal distance
         best_idx = 0
         best_score = float("inf")
         for idx, (x1, y1, x2, y2) in enumerate(self.card_bounds):
@@ -724,6 +910,15 @@ class _BookEditorBase:
             return best_idx, (x1 - 3, y1, y2)
         return best_idx + 1, (x2 + 3, y1, y2)
 
+    def _clear_cross_editor_visuals(self):
+        if self._hover_target_editor is not None:
+            try:
+                if not self._hover_target_editor._closed and self._hover_target_editor.canvas.winfo_exists():
+                    self._hover_target_editor.canvas.delete("drag_indicator")
+            except Exception:
+                pass
+            self._hover_target_editor = None
+
     def _stop_autoscroll(self):
         if self._autoscroll_after_id is not None:
             try:
@@ -743,26 +938,40 @@ class _BookEditorBase:
         if not (self.is_dragging or self._is_marquee_selecting):
             return
 
-        mx, my = self._drag_mouse_xy
-        ch = max(1, self.canvas.winfo_height())
+        # Determine which editor's canvas should auto-scroll (self or hovered cross-PDF target editor)
+        active_ed = self._hover_target_editor if (self.is_dragging and self._hover_target_editor is not None) else self
+        if active_ed._closed or not active_ed.canvas.winfo_exists():
+            return
+
+        if active_ed is self:
+            mx, my = self._drag_mouse_xy
+        else:
+            sx, sy = self._drag_screen_xy
+            mx = sx - active_ed.canvas.winfo_rootx()
+            my = sy - active_ed.canvas.winfo_rooty()
+
+        ch = max(1, active_ed.canvas.winfo_height())
         edge_zone = 65
         scroll_px = 0
 
-        if my < edge_zone:
-            intensity = min(3.2, (edge_zone - my) / 20.0)
-            top_frac, _ = self.canvas.yview()
+        if 0 <= my < edge_zone or (-20 <= my < 0 and active_ed is self):
+            intensity = min(3.2, (edge_zone - max(0, my)) / 20.0)
+            top_frac, _ = active_ed.canvas.yview()
             if top_frac > 0.0:
                 scroll_px = -max(3, int(round(intensity * 13)))
-        elif my > ch - edge_zone:
-            intensity = min(3.2, (my - (ch - edge_zone)) / 20.0)
-            _, bot_frac = self.canvas.yview()
+        elif ch - edge_zone < my <= ch + 20:
+            intensity = min(3.2, (min(ch + 20, my) - (ch - edge_zone)) / 20.0)
+            _, bot_frac = active_ed.canvas.yview()
             if bot_frac < 1.0:
                 scroll_px = max(3, int(round(intensity * 13)))
 
         if scroll_px != 0:
-            self.canvas.yview_scroll(scroll_px, "units")
+            active_ed.canvas.yview_scroll(scroll_px, "units")
             if self.is_dragging:
-                self._update_drag_visuals(mx, my)
+                if active_ed is self:
+                    self._update_drag_visuals(mx, my)
+                else:
+                    self._update_cross_editor_drag_visuals(active_ed, mx, my)
             elif self._is_marquee_selecting:
                 self._update_marquee_visuals(mx, my)
 
@@ -795,9 +1004,13 @@ class _BookEditorBase:
         self.drag_start_x = event.x
         self.drag_start_y = event.y
         self._drag_mouse_xy = (event.x, event.y)
+        self._drag_screen_xy = (event.x_root, event.y_root)
         self.is_dragging = False
+        self._external_drag_triggered = False
+        self._clear_cross_editor_visuals()
         self._is_marquee_selecting = False
         self._collapse_selection_on_click = None
+
         ctrl_held = bool(event.state & 0x0004)
         shift_held = bool(event.state & 0x0001)
 
@@ -847,11 +1060,32 @@ class _BookEditorBase:
         sel_cnt = len(self.selected_indices)
         menu = tk.Menu(self, tearoff=0)
         menu.add_command(
+            label=f"🎨 Open {sel_cnt} Selected Page(s) in Photoshop (PNG)",
+            command=self.open_selected_in_photoshop,
+        )
+        menu.add_command(
+            label=f"🖌️ Open {sel_cnt} Selected Page(s) in Clip Studio Paint (PNG)",
+            command=self.open_selected_in_clip_studio,
+        )
+        menu.add_command(
             label=f"👾 Import {sel_cnt} Selected Page(s) to Aseprite (PNG)",
             command=self.open_selected_in_aseprite,
         )
-        menu.add_command(label="🎨 Open Page in Photoshop (PDF)", command=self.open_selected_in_photoshop)
-        menu.add_command(label="🖌️ Open Page in Clip Studio Paint", command=self.open_selected_in_clip_studio)
+        menu.add_command(
+            label=f"💾 Export {sel_cnt} Selected Page(s) as PNG File(s)...",
+            command=self.export_selected_pages_to_png_folder,
+        )
+
+        # Quick "Copy Selected Page(s) to Other Open PDF" submenu when another PDF editor is open!
+        other_editors = [ed for ed in get_active_editors() if ed is not self]
+        if other_editors:
+            menu.add_separator()
+            for other in other_editors:
+                menu.add_command(
+                    label=f"📥 Copy {sel_cnt} Page(s) into '{other.book_source.name}'",
+                    command=lambda target=other: self.copy_selected_pages_to_editor(target),
+                )
+
         menu.add_separator()
         menu.add_command(label="⭐ Set as Cover (Move to Page 1)", command=self.set_selected_as_cover)
         menu.add_command(label="🔚 Set as Back Cover (Move to Last Page)", command=self.set_selected_as_back_cover)
@@ -863,23 +1097,28 @@ class _BookEditorBase:
 
     def _update_drag_visuals(self, x: int, y: int):
         self.canvas.delete("drag_indicator")
-        slot_idx, line_coords = self._get_drop_slot_at_pos(x, y)
+        _slot_idx, line_coords = self._get_drop_slot_at_pos(x, y)
         if line_coords is not None:
             lx, ly1, ly2 = line_coords
             self.canvas.create_line(
                 lx, ly1, lx, ly2,
-                fill="#00ffcc", width=4, tags="drag_indicator"
+                fill="#00ffcc", width=4, tags="drag_indicator",
             )
             self.canvas.create_oval(
                 lx - 5, ly1 - 4, lx + 5, ly1 + 6,
-                fill="#00ffcc", outline="", tags="drag_indicator"
+                fill="#00ffcc", outline="", tags="drag_indicator",
             )
         cnt = len(self.selected_indices)
         cx = self.canvas.canvasx(x)
         cy = self.canvas.canvasy(y)
-        badge_lbl = f"📄 Moving {cnt} pages" if cnt > 1 else f"📄 Moving Page {(min(self.selected_indices) + 1) if self.selected_indices else 1}"
+        badge_lbl = (
+            f"📄 Moving {cnt} pages"
+            if cnt > 1
+            else f"📄 Moving Page {(min(self.selected_indices) + 1) if self.selected_indices else 1}"
+        )
         tid = self.canvas.create_text(
-            cx + 18, cy + 14,
+            cx + 18,
+            cy + 14,
             text=badge_lbl,
             anchor=tk.NW,
             font=("Segoe UI", 9, "bold"),
@@ -890,9 +1129,46 @@ class _BookEditorBase:
         if bbox:
             bg_id = self.canvas.create_rectangle(
                 bbox[0] - 6, bbox[1] - 3, bbox[2] + 6, bbox[3] + 3,
-                fill="#007acc", outline="#00ffcc", width=1, tags="drag_indicator"
+                fill="#007acc", outline="#00ffcc", width=1, tags="drag_indicator",
             )
             self.canvas.tag_lower(bg_id, tid)
+
+    def _update_cross_editor_drag_visuals(self, target_ed: "_BookEditorBase", tx: int, ty: int):
+        """Draws a live green insertion indicator on the target PDF editor during cross-PDF drag."""
+        if not target_ed.canvas.winfo_exists():
+            return
+        target_ed.canvas.delete("drag_indicator")
+        slot_idx, line_coords = target_ed._get_drop_slot_at_pos(tx, ty)
+        if line_coords is not None:
+            lx, ly1, ly2 = line_coords
+            target_ed.canvas.create_line(
+                lx, ly1, lx, ly2,
+                fill="#22c55e", width=5, tags="drag_indicator",
+            )
+            target_ed.canvas.create_oval(
+                lx - 6, ly1 - 5, lx + 6, ly1 + 7,
+                fill="#22c55e", outline="#ffffff", width=1, tags="drag_indicator",
+            )
+        cnt = len(self.selected_indices)
+        cx = target_ed.canvas.canvasx(tx)
+        cy = target_ed.canvas.canvasy(ty)
+        badge_lbl = f"📥 Insert {cnt} page(s) at Page {slot_idx + 1}"
+        tid = target_ed.canvas.create_text(
+            cx + 16,
+            cy + 14,
+            text=badge_lbl,
+            anchor=tk.NW,
+            font=("Segoe UI", 9, "bold"),
+            fill="#ffffff",
+            tags="drag_indicator",
+        )
+        bbox = target_ed.canvas.bbox(tid)
+        if bbox:
+            bg_id = target_ed.canvas.create_rectangle(
+                bbox[0] - 7, bbox[1] - 4, bbox[2] + 7, bbox[3] + 4,
+                fill="#15803d", outline="#4ade80", width=2, tags="drag_indicator",
+            )
+            target_ed.canvas.tag_lower(bg_id, tid)
 
     def _update_marquee_visuals(self, x: int, y: int):
         ox, oy = self._marquee_origin_canvas
@@ -913,11 +1189,84 @@ class _BookEditorBase:
         self.canvas.delete("marquee_rect")
         self.canvas.create_rectangle(
             rx1, ry1, rx2, ry2,
-            outline="#00b4ff", width=2, dash=(5, 3), tags="marquee_rect"
+            outline="#00b4ff", width=2, dash=(5, 3), tags="marquee_rect",
         )
 
+    def _is_screen_pos_outside_all_editor_windows(self, x_root: int, y_root: int, margin: int = 18) -> bool:
+        """Returns True when cursor has been dragged clear of all active BookEditor toplevel windows."""
+        checked_tops = set()
+        for ed in get_active_editors():
+            try:
+                top = ed.winfo_toplevel()
+                if top in checked_tops or not top.winfo_exists() or not top.winfo_viewable():
+                    continue
+                checked_tops.add(top)
+                wx = top.winfo_rootx()
+                wy = top.winfo_rooty()
+                ww = top.winfo_width()
+                wh = top.winfo_height()
+                if (wx - margin) <= x_root <= (wx + ww + margin) and (wy - margin) <= y_root <= (wy + wh + margin):
+                    return False
+            except Exception:
+                continue
+        return True
+
+    def _start_outbound_png_ole_drag(self):
+        """
+        Exports selected page(s) to lossless 300 DPI PNG files and hands off the active drag
+        gesture to Windows OLE DoDragDrop so dropping onto Photoshop, Clip Studio Paint,
+        Aseprite, File Explorer, or a separate PDF window outputs crisp PNGs.
+        """
+        global _ACTIVE_EXTERNAL_DRAG_SOURCE
+        if self._external_drag_triggered or dnd_helper.is_ole_drag_active():
+            return
+
+        indices = sorted(i for i in self.selected_indices if 0 <= i < len(self.pages))
+        if not indices:
+            return
+
+        self._external_drag_triggered = True
+        self._stop_autoscroll()
+        self.canvas.delete("drag_indicator")
+        self._clear_cross_editor_visuals()
+        self.is_dragging = False
+        self.dragged_card_index = None
+
+        try:
+            self.lbl_status.config(text=f"📤 Exporting {len(indices)} page(s) as lossless 300 DPI PNG for drag & drop...")
+            self.update_idletasks()
+            png_paths = self._export_indices_to_temp_pngs(indices)
+            if not png_paths:
+                return
+
+            _ACTIVE_EXTERNAL_DRAG_SOURCE = self
+            try:
+                dropped = dnd_helper.start_file_drag(png_paths)
+            finally:
+                # Delay clearing briefly so any WM_DROPFILES posted back to self on self-drop is ignored
+                self.after(150, self._clear_external_drag_source)
+
+            if dropped and self.winfo_exists():
+                self.lbl_status.config(
+                    text=f"📤 Dropped {len(png_paths)} lossless PNG page(s) into target app / PDF!"
+                )
+            elif self.winfo_exists():
+                self.lbl_status.config(text="External PNG drag cancelled.")
+        except Exception as err:
+            if self.winfo_exists():
+                self.lbl_status.config(text=f"Drag export error: {err}")
+
+    def _clear_external_drag_source(self):
+        global _ACTIVE_EXTERNAL_DRAG_SOURCE
+        if _ACTIVE_EXTERNAL_DRAG_SOURCE is self:
+            _ACTIVE_EXTERNAL_DRAG_SOURCE = None
+
     def _on_canvas_drag(self, event):
+        if self._external_drag_triggered or dnd_helper.is_ole_drag_active():
+            return
+
         self._drag_mouse_xy = (event.x, event.y)
+        self._drag_screen_xy = (event.x_root, event.y_root)
 
         if self._is_marquee_selecting:
             self._update_marquee_visuals(event.x, event.y)
@@ -926,6 +1275,7 @@ class _BookEditorBase:
 
         if self.dragged_card_index is None:
             return
+
         dist = ((event.x - self.drag_start_x) ** 2 + (event.y - self.drag_start_y) ** 2) ** 0.5
         if dist > 8 and not self.is_dragging:
             self.is_dragging = True
@@ -934,13 +1284,92 @@ class _BookEditorBase:
                 self.selected_indices = {self.dragged_card_index}
             self._ensure_autoscroll_running()
 
-        if self.is_dragging:
-            self._update_drag_visuals(event.x, event.y)
+        if not self.is_dragging:
+            return
+
+        # Alt+Drag immediately starts an external lossless PNG OLE drag (e.g. to Photoshop behind window)
+        alt_held = bool(event.state & 0x20000)
+        if alt_held and dist > 14:
+            self._start_outbound_png_ole_drag()
+            return
+
+        target_ed = find_editor_at_screen_pos(self, event.x_root, event.y_root)
+        if target_ed is not None and target_ed is not self:
+            # Hovering over another open PDF Editor (Split View or second BookEditorWindow)!
+            self.canvas.delete("drag_indicator")
+            if self._hover_target_editor is not None and self._hover_target_editor is not target_ed:
+                self._clear_cross_editor_visuals()
+            self._hover_target_editor = target_ed
+            tx = event.x_root - target_ed.canvas.winfo_rootx()
+            ty = event.y_root - target_ed.canvas.winfo_rooty()
+            self._update_cross_editor_drag_visuals(target_ed, tx, ty)
+            return
+
+        # Cursor is not over another BookEditor — check if dragged outside all BookEditor windows
+        # (e.g., toward Adobe Photoshop, Clip Studio Paint, Aseprite, or File Explorer)
+        if target_ed is None and self._is_screen_pos_outside_all_editor_windows(event.x_root, event.y_root):
+            self._start_outbound_png_ole_drag()
+            return
+
+        # Default: dragging within this PDF editor
+        self._clear_cross_editor_visuals()
+        self._update_drag_visuals(event.x, event.y)
+
+    def copy_selected_pages_to_editor(
+        self,
+        target_ed: "_BookEditorBase",
+        insert_slot: Optional[int] = None,
+    ):
+        """Copies currently selected page(s) from this PDF into target_ed as lossless 300 DPI PNGs."""
+        if target_ed is self or target_ed._closed or not target_ed.winfo_exists():
+            return
+        moving_indices = sorted(i for i in self.selected_indices if 0 <= i < len(self.pages))
+        if not moving_indices:
+            return
+
+        if insert_slot is None:
+            insert_slot = (
+                max(target_ed.selected_indices) + 1
+                if target_ed.selected_indices
+                else len(target_ed.pages)
+            )
+        insert_slot = max(0, min(insert_slot, len(target_ed.pages)))
+
+        self.lbl_status.config(text=f"📤 Copying {len(moving_indices)} page(s) to '{target_ed.book_source.name}'...")
+        self.update_idletasks()
+
+        cloned_items: List[PageItem] = []
+        src_stem = self.book_source.stem
+        for idx in moving_indices:
+            cloned_items.append(self.pages[idx].clone_as_independent_png_item(src_stem, idx + 1))
+
+        for offset, item in enumerate(cloned_items):
+            target_ed.pages.insert(insert_slot + offset, item)
+
+        target_ed.selected_indices = set(range(insert_slot, insert_slot + len(cloned_items)))
+        target_ed.last_selected_index = insert_slot
+        target_ed.is_modified = True
+        target_ed.render_grid()
+        target_ed._scroll_card_into_view(insert_slot)
+
+        cnt = len(cloned_items)
+        target_ed.lbl_status.config(
+            text=f"📥 Inserted {cnt} page(s) from '{self.book_source.name}' at Page {insert_slot + 1}! Click Save to compile."
+        )
+        self.lbl_status.config(
+            text=f"📤 Copied {cnt} page(s) into '{target_ed.book_source.name}' (at Page {insert_slot + 1})."
+        )
 
     def _on_canvas_release(self, event):
         self._stop_autoscroll()
         self.canvas.delete("drag_indicator")
         self.canvas.delete("marquee_rect")
+
+        if self._external_drag_triggered:
+            self._external_drag_triggered = False
+            self.is_dragging = False
+            self.dragged_card_index = None
+            return
 
         if self._is_marquee_selecting:
             self._is_marquee_selecting = False
@@ -950,32 +1379,43 @@ class _BookEditorBase:
             return
 
         if self.is_dragging and self.dragged_card_index is not None and self.selected_indices:
-            insert_slot, _ = self._get_drop_slot_at_pos(event.x, event.y)
-            moving_indices = sorted(i for i in self.selected_indices if 0 <= i < len(self.pages))
-            if moving_indices:
-                moving_set = set(moving_indices)
-                moving_items = [self.pages[i] for i in moving_indices]
-                remaining_items = [p for i, p in enumerate(self.pages) if i not in moving_set]
-                dest_pos = sum(1 for i in range(min(insert_slot, len(self.pages))) if i not in moving_set)
-                new_pages = remaining_items[:dest_pos] + moving_items + remaining_items[dest_pos:]
+            # Check if released over ANOTHER open PDF Editor!
+            target_ed = find_editor_at_screen_pos(self, event.x_root, event.y_root)
+            if target_ed is not None and target_ed is not self:
+                tx = event.x_root - target_ed.canvas.winfo_rootx()
+                ty = event.y_root - target_ed.canvas.winfo_rooty()
+                insert_slot, _ = target_ed._get_drop_slot_at_pos(tx, ty)
+                self._clear_cross_editor_visuals()
+                self.copy_selected_pages_to_editor(target_ed, insert_slot=insert_slot)
+            else:
+                self._clear_cross_editor_visuals()
+                insert_slot, _ = self._get_drop_slot_at_pos(event.x, event.y)
+                moving_indices = sorted(i for i in self.selected_indices if 0 <= i < len(self.pages))
+                if moving_indices:
+                    moving_set = set(moving_indices)
+                    moving_items = [self.pages[i] for i in moving_indices]
+                    remaining_items = [p for i, p in enumerate(self.pages) if i not in moving_set]
+                    dest_pos = sum(1 for i in range(min(insert_slot, len(self.pages))) if i not in moving_set)
+                    new_pages = remaining_items[:dest_pos] + moving_items + remaining_items[dest_pos:]
 
-                if [id(p) for p in new_pages] != [id(p) for p in self.pages]:
-                    self.pages = new_pages
-                    self.selected_indices = set(range(dest_pos, dest_pos + len(moving_items)))
-                    self.last_selected_index = dest_pos
-                    self.is_modified = True
-                    self.render_grid()
-                    if len(moving_items) == 1:
-                        self.lbl_status.config(text=f"Moved page to Page {dest_pos + 1}.")
-                    else:
-                        self.lbl_status.config(
-                            text=f"Moved {len(moving_items)} pages to Pages {dest_pos + 1}–{dest_pos + len(moving_items)}."
-                        )
+                    if [id(p) for p in new_pages] != [id(p) for p in self.pages]:
+                        self.pages = new_pages
+                        self.selected_indices = set(range(dest_pos, dest_pos + len(moving_items)))
+                        self.last_selected_index = dest_pos
+                        self.is_modified = True
+                        self.render_grid()
+                        if len(moving_items) == 1:
+                            self.lbl_status.config(text=f"Moved page to Page {dest_pos + 1}.")
+                        else:
+                            self.lbl_status.config(
+                                text=f"Moved {len(moving_items)} pages to Pages {dest_pos + 1}–{dest_pos + len(moving_items)}."
+                            )
         elif self._collapse_selection_on_click is not None:
             self.selected_indices = {self._collapse_selection_on_click}
             self.last_selected_index = self._collapse_selection_on_click
             self.render_grid()
 
+        self._clear_cross_editor_visuals()
         self.is_dragging = False
         self.dragged_card_index = None
         self._collapse_selection_on_click = None
@@ -1130,7 +1570,7 @@ class _BookEditorBase:
                     err_msg = str(err)
 
             def _done():
-                self.btn_upscale.config(state=tk.NORMAL, text="✨ Smooth Upscale 2x")
+                self.btn_upscale.config(state=tk.NORMAL, text="✨ Upscale 2x")
                 if updated:
                     self.is_modified = True
                     self.render_grid()
@@ -1168,9 +1608,32 @@ class _BookEditorBase:
         self.is_modified = True
         self.render_grid()
 
-    def on_files_dropped(self, file_paths: List[str]):
+    def _compute_drop_insert_index_from_pointer(self) -> int:
+        """Computes exact insertion index from the current mouse cursor if hovering over self.canvas."""
+        try:
+            px, py = self.winfo_pointerxy()
+            if self.canvas.winfo_exists() and self.canvas.winfo_viewable():
+                cx = self.canvas.winfo_rootx()
+                cy = self.canvas.winfo_rooty()
+                cw = self.canvas.winfo_width()
+                ch = self.canvas.winfo_height()
+                if cx <= px <= cx + cw and cy <= py <= cy + ch and self.card_bounds:
+                    slot, _ = self._get_drop_slot_at_pos(px - cx, py - cy)
+                    return max(0, min(slot, len(self.pages)))
+        except Exception:
+            pass
+        return (max(self.selected_indices) + 1) if self.selected_indices else len(self.pages)
+
+    def on_files_dropped(self, file_paths: List[str], insert_at: Optional[int] = None):
+        # Ignore accidental self-drop when an outbound OLE drag is released back onto the same PDF editor
+        if _ACTIVE_EXTERNAL_DRAG_SOURCE is self:
+            return
+
+        if insert_at is None:
+            insert_at = self._compute_drop_insert_index_from_pointer()
+        insert_at = max(0, min(insert_at, len(self.pages)))
+        start_slot = insert_at
         added_count = 0
-        insert_at = min(self.selected_indices) + 1 if self.selected_indices else len(self.pages)
 
         for p_str in file_paths:
             p = Path(p_str)
@@ -1178,12 +1641,24 @@ class _BookEditorBase:
                 ext = p.suffix.lower()
                 if ext in SUPPORTED_IMAGE_EXTS:
                     try:
-                        with Image.open(p) as im:
+                        # Convert non-PNG dropped images into safe lossless PNG copies in DRAG_TEMP_DIR
+                        # so source files remain unlocked and standardized as PNG
+                        if ext != ".png":
+                            unique_tag = f"added_{int(time.time() * 1000) % 1000000}"
+                            staged_png = dnd_helper.export_page_as_png(
+                                p,
+                                page_number=added_count + 1,
+                                book_title=f"{p.stem}_{unique_tag}",
+                            )
+                        else:
+                            staged_png = p
+
+                        with Image.open(staged_png) as im:
                             im.load()
                             w, h = im.size
                             thumb = im.copy()
                             thumb.thumbnail((self.THUMB_WIDTH, self.THUMB_HEIGHT))
-                        item = PageItem(source_type="image_file", source_data=p, label=p.name)
+                        item = PageItem(source_type="image_file", source_data=staged_png, label=p.name)
                         item.width, item.height = w, h
                         item.thumbnail_image = thumb
                         self.pages.insert(insert_at, item)
@@ -1197,16 +1672,23 @@ class _BookEditorBase:
                         try:
                             for i in range(len(doc)):
                                 page_obj = doc.get_page(i)
-                                pw, ph = page_obj.get_size()
-                                scale = min(self.THUMB_WIDTH / max(1, pw), self.THUMB_HEIGHT / max(1, ph))
-                                bitmap = page_obj.render(scale=scale)
+                                try:
+                                    pw, ph = page_obj.get_size()
+                                    scale = min(self.THUMB_WIDTH / max(1, pw), self.THUMB_HEIGHT / max(1, ph))
+                                    bitmap = page_obj.render(scale=scale)
+                                    try:
+                                        thumb_pil = bitmap.to_pil()
+                                    finally:
+                                        bitmap.close()
+                                finally:
+                                    page_obj.close()
                                 item = PageItem(
                                     source_type="pdf_page",
                                     source_data=(p, i),
-                                    label=f"{p.stem} p{i+1}",
+                                    label=f"{p.stem} p{i + 1}",
                                 )
                                 item.width, item.height = int(pw), int(ph)
-                                item.thumbnail_image = bitmap.to_pil()
+                                item.thumbnail_image = thumb_pil
                                 self.pages.insert(insert_at, item)
                                 insert_at += 1
                                 added_count += 1
@@ -1216,95 +1698,129 @@ class _BookEditorBase:
                         print(f"Error loading dropped PDF {p}: {err}", file=sys.stderr)
 
         if added_count > 0:
+            self.selected_indices = set(range(start_slot, start_slot + added_count))
+            self.last_selected_index = start_slot
             self.is_modified = True
             self.render_grid()
-            self.lbl_status.config(text=f"Successfully inserted {added_count} new page(s) into book!")
+            self._scroll_card_into_view(start_slot)
+            self.lbl_status.config(
+                text=f"📥 Inserted {added_count} page(s) at Page {start_slot + 1}! Click Save to compile."
+            )
 
     def prompt_add_photos(self):
         files = filedialog.askopenfilenames(
             parent=self,
-            title="Select Photos to Add to PDF",
+            title="Select Images or PDFs to Insert into Book",
             filetypes=[
-                ("Image & PDF Files", "*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.tiff;*.pdf"),
+                ("Image & PDF Files", "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.tiff;*.tif;*.gif;*.pdf"),
                 ("All Files", "*.*"),
             ],
         )
         if files:
-            self.on_files_dropped(list(files))
+            insert_pos = (max(self.selected_indices) + 1) if self.selected_indices else len(self.pages)
+            self.on_files_dropped(list(files), insert_at=insert_pos)
 
-    # --- Aseprite, Photoshop & Clip Studio Integration ---
+    # --- Aseprite, Photoshop & Clip Studio Integration (Lossless PNG Output) ---
 
-    def _get_active_page_idx(self) -> int:
-        return min(self.selected_indices) if self.selected_indices else 0
+    def _get_selected_or_first_indices(self) -> List[int]:
+        if not self.pages:
+            return []
+        indices = sorted(i for i in self.selected_indices if 0 <= i < len(self.pages))
+        return indices if indices else [0]
+
+    def _export_indices_to_temp_pngs(self, indices: List[int]) -> List[Path]:
+        png_paths: List[Path] = []
+        stem = self.book_source.stem
+        for idx in indices:
+            png_paths.append(self.pages[idx].export_to_png(stem, idx + 1, dpi=300))
+        return png_paths
 
     def open_selected_in_aseprite(self):
-        """Exports all selected page(s) as lossless PNGs and imports them directly into Aseprite."""
-        if not self.pages:
-            return
-        indices = sorted(i for i in self.selected_indices if 0 <= i < len(self.pages))
+        """Exports all selected page(s) as lossless 300 DPI PNGs and imports them directly into Aseprite."""
+        indices = self._get_selected_or_first_indices()
         if not indices:
-            indices = [0]
-
+            return
         try:
-            png_paths: List[Path] = []
-            for idx in indices:
-                page = self.pages[idx]
-                if page.source_type == "pdf_page" and page.rotation == 0 and pdfium:
-                    png_p = dnd_helper.export_page_as_png(page.source_data, idx + 1, self.book_source.stem, dpi=300)
-                elif page.source_type == "image_file" and page.rotation == 0:
-                    png_p = dnd_helper.export_page_as_png(page.source_data, idx + 1, self.book_source.stem)
-                else:
-                    pil_img = page.get_pil_image()
-                    try:
-                        png_p = dnd_helper.export_page_as_png(pil_img, idx + 1, self.book_source.stem)
-                    finally:
-                        pil_img.close()
-                png_paths.append(png_p)
-
+            png_paths = self._export_indices_to_temp_pngs(indices)
             ok, msg = dnd_helper.open_images_in_aseprite(png_paths)
             if ok:
                 self.lbl_status.config(text=f"👾 {msg}")
             else:
-                messagebox.showinfo("Aseprite Export", msg, parent=self)
+                messagebox.showinfo("Aseprite PNG Export", msg, parent=self)
         except Exception as err:
             messagebox.showerror("Aseprite Import Error", str(err), parent=self)
 
     def open_selected_in_photoshop(self):
-        if not self.pages:
+        """Converts/exports all selected page(s) as lossless 300 DPI PNGs and opens them in Adobe Photoshop."""
+        indices = self._get_selected_or_first_indices()
+        if not indices:
             return
-        idx = self._get_active_page_idx()
-        page = self.pages[idx]
         try:
-            pdf_path = self._export_page_to_temp_pdf(page, idx + 1)
-            opened = dnd_helper.open_pdf_in_photoshop(pdf_path)
-            if opened:
-                self.lbl_status.config(text=f"🎨 Sent Page {idx + 1} to Photoshop as PDF.")
+            png_paths = self._export_indices_to_temp_pngs(indices)
+            ok, msg = dnd_helper.open_images_in_photoshop(png_paths, book_title=self.book_source.stem)
+            if ok:
+                self.lbl_status.config(text=f"🎨 {msg}")
             else:
-                messagebox.showinfo("Exported", f"Page {idx + 1} exported to PDF:\n{pdf_path}", parent=self)
+                messagebox.showinfo("Photoshop PNG Export", msg, parent=self)
         except Exception as err:
             messagebox.showerror("Photoshop Export Error", str(err), parent=self)
 
     def open_selected_in_clip_studio(self):
-        if not self.pages:
+        """Converts/exports all selected page(s) as lossless 300 DPI PNGs and opens them in Clip Studio Paint."""
+        indices = self._get_selected_or_first_indices()
+        if not indices:
             return
-        idx = self._get_active_page_idx()
-        page = self.pages[idx]
         try:
-            pdf_path = self._export_page_to_temp_pdf(page, idx + 1)
-            opened = dnd_helper.open_pdf_in_clip_studio(pdf_path)
-            if opened:
-                self.lbl_status.config(text=f"🖌️ Sent Page {idx + 1} to Clip Studio Paint.")
+            png_paths = self._export_indices_to_temp_pngs(indices)
+            ok, msg = dnd_helper.open_images_in_clip_studio(png_paths, book_title=self.book_source.stem)
+            if ok:
+                self.lbl_status.config(text=f"🖌️ {msg}")
+            else:
+                messagebox.showinfo("Clip Studio PNG Export", msg, parent=self)
         except Exception as err:
             messagebox.showerror("Clip Studio Export Error", str(err), parent=self)
 
-    def _export_page_to_temp_pdf(self, page: PageItem, page_num: int) -> Path:
-        if page.source_type == "pdf_page" and page.rotation == 0 and pdfium:
-            return dnd_helper.export_page_as_single_pdf(page.source_data, page_num, self.book_source.stem)
-        pil_img = page.get_pil_image()
-        try:
-            return dnd_helper.export_page_as_single_pdf(pil_img, page_num, self.book_source.stem)
-        finally:
-            pil_img.close()
+    def export_selected_pages_to_png_folder(self):
+        """Exports selected page(s) as lossless 300 DPI .png files to a user-chosen folder."""
+        indices = self._get_selected_or_first_indices()
+        if not indices:
+            return
+        initial_dir = self.book_source.parent if self.book_source.is_file() else self.book_source
+        if len(indices) == 1:
+            idx = indices[0]
+            out_file = filedialog.asksaveasfilename(
+                parent=self,
+                title="Export Page as Lossless PNG...",
+                initialdir=str(initial_dir) if initial_dir.exists() else None,
+                initialfile=f"{self.book_source.stem}_page_{idx + 1:03d}.png",
+                filetypes=[("PNG Image", "*.png")],
+                defaultextension=".png",
+            )
+            if not out_file:
+                return
+            pil_im = self.pages[idx].get_pil_image()
+            try:
+                pil_im.save(out_file, format="PNG", dpi=(300, 300))
+            finally:
+                pil_im.close()
+            self.lbl_status.config(text=f"💾 Exported Page {idx + 1} as lossless PNG: {Path(out_file).name}")
+        else:
+            out_dir = filedialog.askdirectory(
+                parent=self,
+                title=f"Select Destination Folder for {len(indices)} Lossless PNG Pages",
+                initialdir=str(initial_dir) if initial_dir.exists() else None,
+            )
+            if not out_dir:
+                return
+            dest = Path(out_dir)
+            for idx in indices:
+                out_p = dest / f"{self.book_source.stem}_page_{idx + 1:03d}.png"
+                pil_im = self.pages[idx].get_pil_image()
+                try:
+                    pil_im.save(out_p, format="PNG", dpi=(300, 300))
+                finally:
+                    pil_im.close()
+            self.lbl_status.config(text=f"💾 Exported {len(indices)} pages as lossless 300 DPI PNGs to '{dest.name}'.")
 
     # --- Saving & Compiling ---
 
@@ -1361,24 +1877,41 @@ class _BookEditorBase:
                             opened_docs[src_path] = pdfium.PdfDocument(str(src_path))
                         new_doc.import_pages(opened_docs[src_path], [int(orig_idx)])
                     else:
-                        img = page.get_pil_image()
-                        try:
-                            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
-                                tmp_pdf_path = Path(tmp.name)
-                            temp_files.append(tmp_pdf_path)
+                        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+                            tmp_pdf_path = Path(tmp.name)
+                        temp_files.append(tmp_pdf_path)
 
-                            rgb = img.convert("RGB")
+                        # Preserve lossless PNG streams directly via img2pdf when unrotated PNG file
+                        wrote_direct_stream = False
+                        if (
+                            img2pdf
+                            and page.source_type == "image_file"
+                            and page.rotation == 0
+                            and Path(page.source_data).is_file()
+                            and Path(page.source_data).suffix.lower() in (".png", ".jpg", ".jpeg")
+                        ):
                             try:
-                                if img2pdf:
-                                    buf = io.BytesIO()
-                                    rgb.save(buf, format="JPEG", quality=96, subsampling=0)
-                                    tmp_pdf_path.write_bytes(img2pdf.convert(buf.getvalue()))
-                                else:
-                                    rgb.save(tmp_pdf_path, "PDF", resolution=300.0)
+                                raw_bytes = Path(page.source_data).read_bytes()
+                                tmp_pdf_path.write_bytes(img2pdf.convert(raw_bytes))
+                                wrote_direct_stream = True
+                            except Exception:
+                                wrote_direct_stream = False
+
+                        if not wrote_direct_stream:
+                            img = page.get_pil_image()
+                            try:
+                                rgb = img.convert("RGB")
+                                try:
+                                    if img2pdf:
+                                        buf = io.BytesIO()
+                                        rgb.save(buf, format="PNG", dpi=(300, 300))
+                                        tmp_pdf_path.write_bytes(img2pdf.convert(buf.getvalue()))
+                                    else:
+                                        rgb.save(tmp_pdf_path, "PDF", resolution=300.0)
+                                finally:
+                                    rgb.close()
                             finally:
-                                rgb.close()
-                        finally:
-                            img.close()
+                                img.close()
 
                         page_doc = pdfium.PdfDocument(str(tmp_pdf_path))
                         try:
@@ -1423,7 +1956,6 @@ class _BookEditorBase:
                 while True:
                     try:
                         if tmp_target_pdf.parent.resolve() != final_target.parent.resolve():
-                            # Cross-directory / cross-drive Save As fallback: stage in final_target.parent first
                             final_target.parent.mkdir(parents=True, exist_ok=True)
                             with tempfile.NamedTemporaryFile(
                                 dir=str(final_target.parent),
@@ -1494,7 +2026,9 @@ class _BookEditorBase:
                             return
                         self.btn_save.config(state=tk.NORMAL, text="💾 Save / Compile PDF")
                         self.btn_save_as.config(state=tk.NORMAL)
-                        self.lbl_status.config(text="Save cancelled — close any external viewer holding the PDF and click Save again.")
+                        self.lbl_status.config(
+                            text="Save cancelled — close any external viewer holding the PDF and click Save again."
+                        )
 
                     if not self._closed:
                         self.after(0, _cancelled)
@@ -1503,8 +2037,6 @@ class _BookEditorBase:
                 def _success(saved_path=final_target):
                     if not self.winfo_exists():
                         return
-                    # Re-point in-memory page items to the newly saved PDF so subsequent saves
-                    # in the same editor session use the updated page order cleanly.
                     self.book_source = saved_path
                     if not self._is_embedded_panel:
                         self.title(f"Visual Page Rearranger & Cover Editor - {saved_path.name}")
@@ -1529,7 +2061,11 @@ class _BookEditorBase:
                     self.is_modified = False
                     self.render_grid()
                     self.lbl_status.config(text=f"Successfully saved: {saved_path.name}")
-                    messagebox.showinfo("Save Complete", f"PDF successfully compiled and saved to:\n{saved_path}", parent=self)
+                    messagebox.showinfo(
+                        "Save Complete",
+                        f"PDF successfully compiled and saved to:\n{saved_path}",
+                        parent=self,
+                    )
                     if self.on_save_callback:
                         self.on_save_callback(saved_path)
 
@@ -1572,6 +2108,16 @@ class _BookEditorBase:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _unregister_editor(self):
+        self._stop_autoscroll()
+        self._clear_cross_editor_visuals()
+        self._closed = True
+        try:
+            if self in _ACTIVE_EDITORS:
+                _ACTIVE_EDITORS.remove(self)
+        except ValueError:
+            pass
+
     def _on_close(self):
         if self.is_modified:
             confirm = messagebox.askyesnocancel(
@@ -1584,8 +2130,7 @@ class _BookEditorBase:
                 return
             elif confirm is None:
                 return
-        self._stop_autoscroll()
-        self._closed = True
+        self._unregister_editor()
         self.destroy()
 
 
@@ -1611,6 +2156,10 @@ class BookEditorWindow(_BookEditorBase, tk.Toplevel):
             on_before_save_callback=on_before_save_callback,
         )
 
+    def destroy(self):
+        self._unregister_editor()
+        super().destroy()
+
 
 class BookEditorPanel(_BookEditorBase, tk.Frame):
     """Embeddable Visual Page Rearranger & Book Editor panel for inside a top-level Notebook tab."""
@@ -1635,3 +2184,7 @@ class BookEditorPanel(_BookEditorBase, tk.Frame):
         )
         if hasattr(self, "canvas"):
             self.canvas.bind("<ButtonPress-1>", lambda _e: self.focus_set(), add="+")
+
+    def destroy(self):
+        self._unregister_editor()
+        super().destroy()

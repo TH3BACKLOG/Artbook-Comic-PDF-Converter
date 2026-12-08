@@ -35,7 +35,7 @@
   - Optional OCR/Vision: `easyocr` (v1.7.2 PyTorch-based) or local Ollama vision models (e.g. `llama3.2-vision`, `minicpm-v`).
 - **External Art Tools Detected**:
   - **Aseprite**: Installed via Steam at `F:\SteamLibrary\steamapps\common\Aseprite\Aseprite.exe` (auto-detected across `PATH`, Program Files, LocalAppData, Steam libraries `A:`–`Z:`, and Registry `AsepriteFile` / `Steam App 431730`). Requires lossless `.png` raster exports rather than `.pdf`.
-  - **Adobe Photoshop / Clip Studio Paint**: Auto-detected across standard Windows Program Files paths; accepts standalone single-page `.pdf` or `.png` exports.
+  - **Adobe Photoshop / Clip Studio Paint**: Auto-detected across `PATH`, Windows Registry (`App Paths`), and mounted drives `A:`–`Z:`; all actions, conversions, and drag-and-drop exports automatically output lossless 300 DPI `.png` files into `DRAG_TEMP_DIR`.
 
 ---
 
@@ -59,7 +59,7 @@
   1. `📚 PDF Converter`: Sub-tabs for `📁 Scan Folders & Comic Archives (CBR/CBZ)` and `📄 Existing PDFs (300 DPI & Library)` alongside a clean `PDF Compilation & Output Settings` panel (`Separate PDFs` vs `Combine into 1 Master PDF`, quality presets, subfolder preservation, and opt-in Recycle Bin cleanup).
   2. `🌐 Translator`: Full Book, Manga & Artbook Translator Studio with live Engine Diagnostics badges (`Windows Native OCR`, `Cloud Translate`, and auto-discovered local `Ollama` models), 1-click `▶ Start Ollama` & `🧪 Test Translator`, book/PDF/folder queue, **Live Side-by-Side Original vs. English Scanlated Page Preview**, and batch scanlation/guide generation.
   3. `📖 Comic Reader`: Hosts `ComicReaderPanel` (`reader.py`) directly inside the tab with a library book dropdown, file/folder pickers, `↗ Pop Out Window`, and Windows default PDF/CBZ association setup.
-  4. `✏️ Page Editor`: Hosts `BookEditorPanel` (`book_editor.py`) directly inside the tab with a book/folder selector, inbound drag-and-drop page insertion, and `↗ Pop Out Window`.
+  4. `✏️ Page Editor`: Hosts `BookEditorPanel` (`book_editor.py`) directly inside the tab with a book/folder selector, **1-click `📖⇄📖 Split View (2nd PDF)` side-by-side dual-PDF mode** for dragging & dropping pages directly from one PDF to another, inbound drag-and-drop page insertion, and `↗ Pop Out Window`.
   5. `🕹️ Game Gallery Ripper`: Lazy-loaded embedded `CapcomArcExtractorWindow` (`capcom_arc_extractor.py`) right inside the tab (plus `↗ Pop Out Window`).
   6. `🧹 Duplicate Cleaner`: Lazy-loaded embedded `DuplicateManagerWindow` right inside the tab (plus `↗ Pop Out Window`).
   7. `🧩 Sprite & Art Apps`: Direct launcher cards for **Sprite & Anatomy Studio** (`D:\Books\Sprites\sprite_anatomy_studio.py` — Splitter & Builder modes), **Aseprite**, **Adobe Photoshop**, and **Clip Studio Paint**.
@@ -98,8 +98,9 @@
 - Visual gallery of page thumbnails with `[★ COVER (Page 1)]` and `[🔚 BACK COVER (Page N)]` badges and multi-selection (`Shift+Click`, `Ctrl+Click`, `Ctrl+A`, and empty-space rubber-band marquee drag).
 - Multi-page drag & drop and `◀ Left` / `▶ Right` block reordering with live cyan insertion-slot indicators, floating page-count drag badge, cursor-following smooth edge **auto-scroll**, and window-scoped `<MouseWheel>` scrolling.
 - `⭐ Set as Cover` (Move to First), `🔚 Set as Back Cover` (Move to Last), and `✨ Smooth Upscale 2x` page enhancement buttons & right-click menu actions.
-- Inbound Windows Drag & Drop: Drag photos (JPG, PNG, WEBP, etc.) or PDFs from Windows File Explorer directly onto the grid to insert them into the PDF.
-- External Editor Export: `👾 Import to Aseprite` button & right-click card menu (exports single or multi-selected pages as lossless PNGs to `DRAG_TEMP_DIR`), plus `🎨 Open in Photoshop` / Clip Studio single-page PDF export and outbound drag-out.
+- **Cross-PDF Drag & Drop (`_ACTIVE_EDITORS`)**: Drag single or multi-selected pages directly from one open PDF editor onto another (in side-by-side Split View or across separate `BookEditorWindow`s) with live green insertion-slot preview (`📥 Insert N page(s) at Page X`) and target edge auto-scroll, cloning transferred pages as independent lossless 300 DPI `.png` assets.
+- **Inbound & Outbound Lossless PNG Drag & Drop**: Drop external photos (JPG, WEBP, BMP, TIFF, PNG) or PDFs at the exact hovered card slot (auto-converting non-PNG images to lossless PNG in `DRAG_TEMP_DIR`), or drag selected page cards outside the editor window (`Drag` or `Alt+Drag`) directly into **Adobe Photoshop**, **Clip Studio Paint**, **Aseprite**, File Explorer, or another PDF window as lossless 300 DPI `.png` files.
+- **External Photo Software PNG Export**: `🎨 Photoshop (PNG)`, `🖌️ Clip Studio (PNG)`, and `👾 Aseprite (PNG)` buttons & right-click card menu actions export single or multi-selected pages as lossless 300 DPI `.png` files to `DRAG_TEMP_DIR` (plus `💾 Export Selected Page(s) as PNG File(s)...`).
 - Lock-hardened atomic lossless compilation & saving (`_atomic_replace_file`) using `pypdfium2`, `img2pdf`, Read-Only attribute clearing, transient lock retries, interactive Retry / Save-As lock recovery, and post-save page re-indexing so interrupted writes or open viewers never corrupt or lose edits.
 
 ### `reader.py` & `reader.bat` (Built-in Comic & Artbook Reader)
@@ -116,7 +117,7 @@
 - **Smooth Upscaling & Background Pre-Upscaling**:
   - `✨ Smooth Upscale` A/B toggle button (`U` key) supporting both single pages and double-page spreads.
   - Right-click preset menu on the upscale button (`2x Smooth`, `2x Crisp`, `4x Ultra`, `Auto-Upscale`) and background next-page pre-upscaling.
-- **External App Export**: `👾 Aseprite` button, canvas right-click context menu, outbound PDF drag-and-drop (`Drag` canvas into Photoshop/CSP), and `Ctrl+Drag` lossless PNG drag-out.
+- **External App & Cross-PDF PNG Export**: `🎨 Photoshop (PNG)` and `👾 Aseprite` buttons, canvas right-click context menu (`Open in Photoshop (PNG)`, `Open in Clip Studio Paint (PNG)`, `Add Current Page to '<Open PDF>'`), and native Windows Shell OLE lossless 300 DPI `.png` drag-out from both the main page canvas and thumbnail sidebar directly into Photoshop, Clip Studio Paint, Aseprite, or another open PDF.
 - Transparent in-memory archive reading: Reads `.pdf` and images directly from inside `.zip`, `.cbz`, `.7z`, and `.cb7` archives without permanent disk decompression.
 
 ### `register_windows_reader.bat` & `unregister_windows_reader.bat`
@@ -137,8 +138,8 @@
 
 ### `dnd_helper.py` (Windows Drag & Drop & External Art App Integration)
 - Inbound `WM_DROPFILES` support via `windnd` (primary) and 64-bit safe `ctypes` `LONG_PTR`/`WNDPROC` subclassing fallback (`GetWindowLongPtrW`, `SetWindowLongPtrW`, `CallWindowProcW`, `DragAcceptFiles` with explicit 64-bit `argtypes`/`restype`).
-- Outbound Windows OLE `DoDragDrop` (`CF_HDROP`) for dragging pages directly into external editors.
-- Auto-detection and direct launch for **Aseprite** (`find_aseprite_path`, `export_page_as_png`, `open_images_in_aseprite`), **Adobe Photoshop**, and **Clip Studio Paint** (`export_page_as_single_pdf`).
+- Outbound UI-thread Windows OLE `DoDragDrop` (`start_file_drag`) backed by native Windows Explorer Shell `IShellFolder.GetUIObjectOf(..., IID_IDataObject)` (supporting `CF_HDROP`, `FileNameW`, `Shell IDList Array`, and `DragImageBits`, with full `EnumFormatEtc` fallback) and `ReleaseCapture()` handoff.
+- Auto-detection and lossless 300 DPI `.png` conversion/launch (`export_page_as_png`, `ensure_png_for_photo_app`) for **Adobe Photoshop** (`open_images_in_photoshop`), **Clip Studio Paint** (`open_images_in_clip_studio`), and **Aseprite** (`open_images_in_aseprite`).
 
 ### `capcom_arc_extractor.py` & `capcom_extractor.bat` (Universal Game Gallery, Sprite & Archive Ripper)
 - Pure-Python, strictly read-only multi-engine game artwork, digital artbook, and sprite extractor + live viewer requiring zero external CLI/modding binaries:
@@ -158,7 +159,7 @@
 
 ## 4. Key Conventions & Rules
 1. **Preserve Raw Assets**: Never delete or overwrite raw scans or un-translated original PDFs by default. All deletions must be explicit, opt-in, confirmed with dialogs, and route to the Windows Recycle Bin by default (`send2trash` + `SHFileOperationW` fallback). Always create new PDFs or output translated companion files (`<Title> [English Translated].pdf`).
-2. **External App Export Safety**: External editor exports (`export_page_as_png` for Aseprite, `export_page_as_single_pdf` for Photoshop/CSP) must always write temporary copies into `DRAG_TEMP_DIR` so saving inside an external editor never overwrites raw library files.
+2. **External App Export Safety & PNG Output**: External photo-editor exports and drag-outs (`export_page_as_png`, `ensure_png_for_photo_app` for Adobe Photoshop, Clip Studio Paint, and Aseprite) must always convert/output lossless 300 DPI `.png` temporary copies into `DRAG_TEMP_DIR` so saving inside an external editor never overwrites raw library files.
 3. **Memory Safety & Stream Packaging**: Always set `Image.MAX_IMAGE_PIXELS = None`. Do NOT load entire high-resolution artbook PDFs into RAM simultaneously; stream rendered pages using `tempfile.TemporaryDirectory` with `ignore_cleanup_errors=True` and `img2pdf` direct stream wrapping.
 4. **Windows File Locks**: Always wrap opened PIL `Image` and `pypdfium2` objects in explicit `try...finally` blocks to guarantee handles are closed before temporary directory disposal or atomic `os.replace`.
 5. **Logging**: All tool operations, startup diagnostics, and errors are logged under `0. Artbook-Comic-PDF-Converter\logs\`. Install global exception hooks inside `gui.main()`, never at module import time.
@@ -196,3 +197,4 @@
 26. **Unified Sprite & Anatomy Studio Integration (`gui.py` + `D:\Books\Sprites\sprite_anatomy_studio.py`)**: Integrated 1-click toolbar & context-menu launch into the companion 3-tab Sprite & Anatomy Studio (Anatomy/Sprite Photo Splitter with border-flood BG removal & grid slicing, Sprite Sheet `.PNG`/`.JSON` + 300 DPI PDF Builder, and Weapons Fighter / 3D Loomis Head Generators).
 27. **Universal Game Gallery, Sprite & Archive Ripper (`capcom_arc_extractor.py`, `capcom_extractor.bat`, `gui.py`)**: Pure-Python, read-only multi-format game extractor & live previewer supporting Capcom `.arc`/`.tex` (*CFC 1 & 2*, *MvC*, *UMvC3*), Digital Eclipse `.mbundle`/`bplist00` (*Street Fighter 30th Anniversary Collection*), DirectX `DX10` `.dds` (*SHINOBI: Art of Vengeance* 7016×2480 Digital Artbook), Unity `UnityFS` `.bundle`/`.assets` (*NINJA GAIDEN: Ragebound*, *SHINOBI*), Dimps `#EMB`/`#EMZ` (*SSFIV: AE*), Godot `.pck`, and universal embedded `PNG`/`DDS`/`WEBP` signature carving with 1-click PNG + 300 DPI Artbook PDF export.
 28. **Unified Top-Tabbed Studio UI & Zero-Install Windows Native OCR + Ollama Translator (`gui.py`, `translator.py`, `reader.py`, `book_editor.py`, `capcom_arc_extractor.py`)**: Redesigned `gui.py` with 7 top-level program tabs (`📚 PDF Converter`, `🌐 Translator`, `📖 Comic Reader`, `✏️ Page Editor`, `🕹️ Game Gallery Ripper`, `🧹 Duplicate Cleaner`, `🧩 Sprite & Art Apps`), embeddable panels (`ComicReaderPanel`, `BookEditorPanel`, embedded Ripper & Duplicate Manager), collapsible Activity Log drawer, persistent Windows 10/11 WinRT Native OCR bridge (`ja`, `en-US`, `fr-FR`) with speech-bubble clustering, batched Google Translate, and auto-discovered local Ollama LLM translation (`qwen3:8b`, `llama3.1:8b`, etc.) with live side-by-side page scanlation preview.
+29. **Cross-PDF Page Drag & Drop + Lossless PNG Output for Photoshop & Photo Software (`dnd_helper.py`, `book_editor.py`, `reader.py`, `gui.py`, `capcom_arc_extractor.py`)**: Added side-by-side Dual-PDF Split View (`📖⇄📖 Split View (2nd PDF)`) in `✏️ Page Editor` and `📖⇄📖 Open 2nd PDF...` in standalone `BookEditorWindow`, live cross-PDF drag-and-drop page copying across open PDF editors (and from `ComicReader` canvas/thumbnails into any open PDF), cursor-slot-aware inbound drops with automatic non-PNG -> lossless PNG staging, native Windows Shell `IDataObject` OLE drag-out, and lossless 300 DPI `.png` conversion/output across all **Adobe Photoshop**, **Clip Studio Paint**, and **Aseprite** actions and drag-outs.

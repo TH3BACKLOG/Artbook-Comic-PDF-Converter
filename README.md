@@ -26,11 +26,12 @@ Includes a **built-in Sumatra-style Comic & Artbook Reader**, **Visual Page Rear
   - **Spread Alignment & Auto Landscape Splashes**: 1-click toolbar toggle (`★ Cover Alone`, `📖 1-2 Paired`, `📘 Cover + Back` / hotkeys `C` & `O`) to align facing pages, plus automatic standalone display for wide 2-page panorama scans.
   - **Smooth 2-Stage Zoom, Canvas Panning & Edge-Directed Upscaling**: LRU page caching, debounced 2-stage zoom (`BILINEAR` preview -> `LANCZOS` settle), click-and-drag zoomed panning, A/B `✨ Smooth Upscale` (`2x Smooth`, `2x Crisp`, `4x Ultra`, `Auto-Upscale`) with background next-page pre-upscaling, `👾 Aseprite` export, Text-to-Speech (`tts_helper.py`) narration with auto-flip, and Windows Explorer context-menu registration (`register_windows_reader.bat`).
 
-- **✏️ Visual Page Rearranger & Cover Editor (`book_editor.py`) & Aseprite / Photoshop Integration (`dnd_helper.py`)**:
-  - Multi-select (`Ctrl+Click`, `Shift+Click`, `Ctrl+A`, or marquee box drag) and drag & drop multiple pages at once with live insertion indicators and smooth cursor-following auto-scroll, or click `⭐ Set as Cover` / `🔚 Set as Back Cover`, rotate, smooth-upscale 2x, or delete.
+- **✏️ Visual Page Rearranger, Cross-PDF Drag & Drop (`book_editor.py`) & Photo App PNG Integration (`dnd_helper.py`)**:
+  - **Drag & Drop Pages Between PDFs**: Click **`📖⇄📖 Split View (2nd PDF)`** in the `✏️ Page Editor` tab (or open two `BookEditorWindow`s / drag straight out of `ComicReader`) to drag single or multi-selected pages directly from one PDF into another with live insertion-slot indicators and edge auto-scrolling.
+  - Multi-select (`Ctrl+Click`, `Shift+Click`, `Ctrl+A`, or marquee box drag) and drag & drop multiple pages at once, or click `⭐ Cover` / `🔚 Back Cover`, rotate, smooth-upscale 2x, or delete.
   - Lock-free PDF editing & saving even while the PDF is open in the built-in Reader (`reader.py`).
-  - Drop external photos or PDFs from Windows Explorer directly onto the grid to insert pages into existing PDFs.
-  - One-click import of single or multi-selected pages/images as lossless PNGs into **Aseprite** (`👾 Aseprite`), **Sprite & Anatomy Studio** (`🧩 Sprite & Anatomy Studio`), or standalone PDFs into **Adobe Photoshop** and **Clip Studio Paint**.
+  - Drop external photos (JPG, WEBP, BMP, TIFF, PNG) or PDFs from Windows Explorer directly onto any card slot to insert pages.
+  - **Automatic Lossless PNG Output for Photo Software**: Dragging pages out of the Reader or Page Editor (or clicking `🎨 Photoshop (PNG)`, `🖌️ Clip Studio (PNG)`, or `👾 Aseprite (PNG)`) automatically converts/exports selected images and PDF pages into crisp, lossless 300 DPI `.png` files for instant editing in **Adobe Photoshop**, **Clip Studio Paint**, **Aseprite**, and **Sprite & Anatomy Studio**.
 
 - **✨ 300 DPI High-Resolution PDF Re-Rendering & Smart Pre-Detection**:
   - Re-render lower-resolution PDFs into crisp 300 DPI documents (`<Title> [300 DPI].pdf`) via `pypdfium2` + `img2pdf`.

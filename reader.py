@@ -8,8 +8,9 @@ Features:
 3. Smooth Zoom & Pan: Debounced resize, instant interactive zoom + Lanczos settle, and drag-panning when zoomed.
 4. Smooth AI Page Upscaling: Multi-mode edge-directed upscaling (2x Smooth, 2x Crisp, 4x Ultra, Auto-Upscale)
    for both single pages and double-page spreads.
-5. External Creative App Integration: One-click export & launch into Aseprite (PNG), Adobe Photoshop (PDF),
-   and Clip Studio Paint (PDF), plus OLE file drag-and-drop.
+5. External Creative App Integration: One-click export & launch into Aseprite, Adobe Photoshop,
+   and Clip Studio Paint as lossless 300 DPI PNGs, plus native Shell OLE PNG drag-and-drop into
+   photo software or other open PDFs.
 """
 
 import contextlib
@@ -44,9 +45,10 @@ except ImportError:
     pdfium = None
 
 try:
-    from book_editor import BookEditorWindow
+    from book_editor import BookEditorWindow, get_active_editors as get_active_book_editors
 except ImportError:
     BookEditorWindow = None
+    get_active_book_editors = None
 
 try:
     from folder_to_pdf import extract_archive_images
@@ -120,6 +122,7 @@ class _ComicReaderBase:
         self.drag_start_x = 0
         self.drag_start_y = 0
         self._did_pan_or_drag = False
+        self._drag_out_started = False
 
         if not self._is_embedded_panel:
             self.title(f"Artbook & Comic Reader - {self.book_source.name}")
@@ -129,6 +132,7 @@ class _ComicReaderBase:
         self._setup_theme()
         self._build_ui()
         if not self._is_embedded_panel:
+            dnd_helper.register_drop_target(self, self._on_reader_files_dropped)
             self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._load_book()
 
@@ -373,10 +377,10 @@ class _ComicReaderBase:
         )
         self.btn_aseprite.pack(side=tk.LEFT, padx=2)
 
-        # Photoshop Launch Button (PDF)
+        # Photoshop Launch Button (Lossless PNG)
         self.btn_photoshop = tk.Button(
             right_box,
-            text="🎨 Photoshop",
+            text="🎨 Photoshop (PNG)",
             command=self.open_current_in_photoshop,
             font=("Segoe UI", 9, "bold"),
             bg="#001e36" if self.dark_mode else "#31a8ff",
@@ -458,7 +462,7 @@ class _ComicReaderBase:
 
         self.lbl_footer = tk.Label(
             self.bottom_bar,
-            text="Tip: Click left/right to flip • Ctrl+Wheel = Smooth Zoom • Right-click page for Aseprite/Photoshop/Upscale",
+            text="Tip: Drag page out to another PDF or Photoshop (as PNG) • Click edges to flip • Ctrl+Wheel = Zoom",
             font=("Segoe UI", 8),
             bg=self.bar_bg,
             fg=self.text_muted,
@@ -538,6 +542,25 @@ class _ComicReaderBase:
             except Exception:
                 pass
             self.pdf_doc = None
+
+    def _on_reader_files_dropped(self, file_paths: List[str]):
+        """Opens a dropped PDF, comic archive, or folder in the standalone Reader window."""
+        for p_str in file_paths:
+            p = Path(p_str)
+            if p.exists():
+                self.book_source = p
+                self.current_page = 0
+                if not self._is_embedded_panel:
+                    self.title(f"Artbook & Comic Reader - {self.book_source.name}")
+                self.lbl_title.config(
+                    text=self.book_source.name[:28] + ("…" if len(self.book_source.name) > 28 else "")
+                )
+                self._upscaled_cache.clear()
+                self._upscale_bypass.clear()
+                self._load_book()
+                if self.show_sidebar:
+                    self._populate_sidebar_thumbnails()
+                break
 
     def _on_window_focus_in(self, event):
         """Auto-reloads disk PDF if it was modified externally while the Reader was open."""
@@ -1033,27 +1056,30 @@ class _ComicReaderBase:
         self.drag_start_x = event.x
         self.drag_start_y = event.y
         self._did_pan_or_drag = False
+        self._drag_out_started = False
         if self._is_zoomed_scrollable:
             self.canvas.scan_mark(event.x, event.y)
 
     def _on_canvas_drag(self, event):
+        if self._drag_out_started or dnd_helper.is_ole_drag_active():
+            return
         dist = ((event.x - self.drag_start_x) ** 2 + (event.y - self.drag_start_y) ** 2) ** 0.5
         if dist < 6:
             return
         self._did_pan_or_drag = True
 
-        # Shift+Drag always drags page out to external app; normal drag pans when zoomed in
+        # Shift/Ctrl/Alt+Drag always drags page out as lossless PNG; normal drag pans when zoomed in
         shift_held = bool(event.state & 0x0001)
         ctrl_held = bool(event.state & 0x0004)
-        if self._is_zoomed_scrollable and not shift_held and not ctrl_held:
+        alt_held = bool(event.state & 0x20000)
+        if self._is_zoomed_scrollable and not (shift_held or ctrl_held or alt_held):
             self.canvas.scan_dragto(event.x, event.y, gain=1)
         elif dist > 22:
-            if ctrl_held:
-                self.drag_current_page_as_png()
-            else:
-                self.drag_current_page_to_photoshop()
+            self._drag_out_started = True
+            self.drag_current_page_as_png()
 
     def _on_canvas_release(self, event):
+        self._drag_out_started = False
         if self._did_pan_or_drag:
             self._did_pan_or_drag = False
             return
@@ -1225,7 +1251,27 @@ class _ComicReaderBase:
                                 fill=self.text_color,
                                 font=("Segoe UI", 8),
                             )
-                            self.sidebar_canvas.tag_bind(item, "<Button-1>", lambda e, p_i=i: self.jump_to_page(p_i))
+                            def _on_thumb_press(ev, p_i=i):
+                                self._thumb_drag_origin = (ev.x, ev.y, p_i, False)
+
+                            def _on_thumb_motion(ev, p_i=i):
+                                orig = getattr(self, "_thumb_drag_origin", None)
+                                if not orig or orig[3] or dnd_helper.is_ole_drag_active():
+                                    return
+                                ox, oy, idx_p, _ = orig
+                                if ((ev.x - ox) ** 2 + (ev.y - oy) ** 2) ** 0.5 > 14:
+                                    self._thumb_drag_origin = (ox, oy, idx_p, True)
+                                    self.drag_specific_pages_as_png([idx_p])
+
+                            def _on_thumb_release(_ev, p_i=i):
+                                orig = getattr(self, "_thumb_drag_origin", None)
+                                self._thumb_drag_origin = None
+                                if not orig or not orig[3]:
+                                    self.jump_to_page(p_i)
+
+                            self.sidebar_canvas.tag_bind(item, "<ButtonPress-1>", _on_thumb_press)
+                            self.sidebar_canvas.tag_bind(item, "<B1-Motion>", _on_thumb_motion)
+                            self.sidebar_canvas.tag_bind(item, "<ButtonRelease-1>", _on_thumb_release)
 
                     self.after(0, _draw)
 
@@ -1442,14 +1488,28 @@ class _ComicReaderBase:
                 self.next_page()
                 self.after(350, self.toggle_tts)
 
-    # --- External Creative App Integration (Aseprite, Photoshop, Clip Studio) ---
+    # --- External Creative App Integration (Lossless PNG for Photoshop, Clip Studio & Aseprite) ---
 
     def _show_canvas_context_menu(self, event):
         menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="🎨 Open Page in Photoshop (PNG)", command=self.open_current_in_photoshop)
+        menu.add_command(label="🖌️ Open Page in Clip Studio Paint (PNG)", command=self.open_current_in_clip_studio)
         menu.add_command(label="👾 Import Page to Aseprite (PNG)", command=self.open_current_in_aseprite)
-        menu.add_command(label="🎨 Open Page in Photoshop (PDF)", command=self.open_current_in_photoshop)
-        menu.add_command(label="🖌️ Open Page in Clip Studio Paint (PDF)", command=self.open_current_in_clip_studio)
         menu.add_command(label="📋 Copy Page Image to Clipboard (Ctrl+C)", command=self.copy_page_to_clipboard)
+
+        if get_active_book_editors is not None:
+            open_editors = [
+                ed for ed in get_active_book_editors()
+                if ed.book_source.resolve() != self.book_source.resolve()
+            ]
+            if open_editors:
+                menu.add_separator()
+                for ed in open_editors:
+                    menu.add_command(
+                        label=f"📥 Add Current Page to '{ed.book_source.name}'",
+                        command=lambda target_ed=ed: self._send_current_page_to_book_editor(target_ed),
+                    )
+
         menu.add_separator()
         menu.add_command(
             label="✨ Smooth Upscale Page 2x",
@@ -1465,28 +1525,21 @@ class _ComicReaderBase:
         )
         menu.tk_popup(event.x_root, event.y_root)
 
-    def _export_current_to_temp_pdf(self) -> Path:
-        """Exports the active page to a standalone .pdf specifically for Photoshop / CSP."""
-        p_idx = self.current_page
-        # If page was AI-upscaled, export the upscaled image!
-        if p_idx in self._upscaled_cache and p_idx not in self._upscale_bypass:
-            return dnd_helper.export_page_as_single_pdf(
-                self._upscaled_cache[p_idx],
-                p_idx + 1,
-                self.book_source.stem,
-            )
-        if (self.pdf_doc is not None or self._disk_pdf_path is not None) and self.book_source.suffix.lower() == ".pdf" and self.book_source.is_file():
-            return dnd_helper.export_page_as_single_pdf(
-                (self.book_source, p_idx),
-                p_idx + 1,
-                self.book_source.stem,
-            )
-        img = self._get_page_pil_image(p_idx)
-        return dnd_helper.export_page_as_single_pdf(img, p_idx + 1, self.book_source.stem)
+    def _send_current_page_to_book_editor(self, target_ed):
+        """Exports the current view page(s) as lossless 300 DPI PNGs and inserts them into target_ed."""
+        try:
+            png_paths = self._export_current_to_temp_pngs()
+            if png_paths and not getattr(target_ed, "_closed", True) and target_ed.winfo_exists():
+                insert_pos = (max(target_ed.selected_indices) + 1) if target_ed.selected_indices else len(target_ed.pages)
+                target_ed.on_files_dropped([str(p) for p in png_paths], insert_at=insert_pos)
+                self.lbl_footer.config(
+                    text=f"📥 Added {len(png_paths)} page(s) as lossless PNG into '{target_ed.book_source.name}'!"
+                )
+        except Exception as err:
+            messagebox.showerror("Add Page Error", str(err), parent=self)
 
-    def _export_current_to_temp_pngs(self) -> List[Path]:
-        """Exports active page(s) in current view to lossless .png files for Aseprite."""
-        pages = self.get_pages_for_current_view() or [self.current_page]
+    def _export_pages_to_temp_pngs(self, pages: List[int]) -> List[Path]:
+        """Exports specific page index(es) to lossless 300 DPI .png files for Photoshop, CSP, Aseprite & Cross-PDF DnD."""
         out_paths: List[Path] = []
         for p_idx in pages:
             if p_idx in self._upscaled_cache and p_idx not in self._upscale_bypass:
@@ -1495,7 +1548,11 @@ class _ComicReaderBase:
                     page_number=p_idx + 1,
                     book_title=self.book_source.stem,
                 )
-            elif (self.pdf_doc is not None or self._disk_pdf_path is not None) and self.book_source.suffix.lower() == ".pdf" and self.book_source.is_file():
+            elif (
+                (self.pdf_doc is not None or self._disk_pdf_path is not None)
+                and self.book_source.suffix.lower() == ".pdf"
+                and self.book_source.is_file()
+            ):
                 png_p = dnd_helper.export_page_as_png(
                     (self.book_source, p_idx),
                     page_number=p_idx + 1,
@@ -1512,6 +1569,11 @@ class _ComicReaderBase:
             out_paths.append(png_p)
         return out_paths
 
+    def _export_current_to_temp_pngs(self) -> List[Path]:
+        """Exports active page(s) in current view to lossless 300 DPI .png files."""
+        pages = self.get_pages_for_current_view() or [self.current_page]
+        return self._export_pages_to_temp_pngs(pages)
+
     def open_current_in_aseprite(self):
         """Exports active page(s) as lossless PNG and opens directly in Aseprite."""
         try:
@@ -1525,38 +1587,51 @@ class _ComicReaderBase:
             messagebox.showerror("Aseprite Import Error", str(err), parent=self)
 
     def open_current_in_photoshop(self):
-        """One-click launches current page directly into Adobe Photoshop as a PDF."""
+        """Exports active page(s) as lossless 300 DPI PNG and opens directly in Adobe Photoshop."""
         try:
-            pdf_path = self._export_current_to_temp_pdf()
-            dnd_helper.open_pdf_in_photoshop(pdf_path)
-            self.lbl_footer.config(text=f"🎨 Opened Page {self.current_page + 1} in Photoshop (PDF).")
+            png_paths = self._export_current_to_temp_pngs()
+            ok, msg = dnd_helper.open_images_in_photoshop(png_paths, book_title=self.book_source.stem)
+            if ok:
+                self.lbl_footer.config(text=f"🎨 {msg}")
+            else:
+                messagebox.showinfo("Photoshop PNG Export", msg, parent=self)
         except Exception as err:
             messagebox.showerror("Photoshop Error", str(err), parent=self)
 
     def open_current_in_clip_studio(self):
-        """One-click launches current page directly into Clip Studio Paint as a PDF."""
+        """Exports active page(s) as lossless 300 DPI PNG and opens directly in Clip Studio Paint."""
         try:
-            pdf_path = self._export_current_to_temp_pdf()
-            dnd_helper.open_pdf_in_clip_studio(pdf_path)
-            self.lbl_footer.config(text=f"🖌️ Opened Page {self.current_page + 1} in Clip Studio Paint (PDF).")
+            png_paths = self._export_current_to_temp_pngs()
+            ok, msg = dnd_helper.open_images_in_clip_studio(png_paths, book_title=self.book_source.stem)
+            if ok:
+                self.lbl_footer.config(text=f"🖌️ {msg}")
+            else:
+                messagebox.showinfo("Clip Studio PNG Export", msg, parent=self)
         except Exception as err:
             messagebox.showerror("Clip Studio Error", str(err), parent=self)
 
-    def drag_current_page_to_photoshop(self):
-        """Initiates Windows OLE drag drop with a single-page PDF for Photoshop/CSP."""
+    def drag_specific_pages_as_png(self, pages: List[int]):
+        """Initiates Windows OLE drag-and-drop with lossless 300 DPI PNG(s) for specified page indices."""
         try:
-            pdf_path = self._export_current_to_temp_pdf()
-            dnd_helper.start_file_drag([str(pdf_path)])
-        except Exception as err:
-            print(f"Error during drag to Photoshop: {err}", file=sys.stderr)
-
-    def drag_current_page_as_png(self):
-        """Initiates Windows OLE drag drop with lossless PNG(s) for Aseprite / raster editors."""
-        try:
-            png_paths = self._export_current_to_temp_pngs()
-            dnd_helper.start_file_drag([str(p) for p in png_paths])
+            self.lbl_footer.config(text="📤 Preparing lossless 300 DPI PNG for drag & drop...")
+            self.update_idletasks()
+            png_paths = self._export_pages_to_temp_pngs(pages)
+            dropped = dnd_helper.start_file_drag([str(p) for p in png_paths])
+            if dropped and self.winfo_exists():
+                self.lbl_footer.config(text=f"📤 Dropped {len(png_paths)} lossless PNG page(s)!")
+            elif self.winfo_exists():
+                self.lbl_footer.config(text="PNG drag cancelled.")
         except Exception as err:
             print(f"Error during PNG drag: {err}", file=sys.stderr)
+
+    def drag_current_page_to_photoshop(self):
+        """Initiates Windows OLE drag-and-drop outputting lossless 300 DPI PNG(s) for Photoshop/CSP/PDFs."""
+        self.drag_current_page_as_png()
+
+    def drag_current_page_as_png(self):
+        """Initiates Windows OLE drag-and-drop with lossless 300 DPI PNG(s) for Photoshop / other PDFs."""
+        pages = self.get_pages_for_current_view() or [self.current_page]
+        self.drag_specific_pages_as_png(pages)
 
     def copy_page_to_clipboard(self):
         """Copies current page image to clipboard."""

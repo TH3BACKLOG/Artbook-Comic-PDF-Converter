@@ -2727,7 +2727,8 @@ class CapcomArcExtractorWindow:
         prev_actions.pack(fill=tk.X, pady=(5, 0))
         self.prev_meta_lbl = ttk.Label(prev_actions, text="", font=("Segoe UI", 8))
         self.prev_meta_lbl.pack(side=tk.LEFT)
-        ttk.Button(prev_actions, text="👾 Send Preview to Aseprite", command=self._send_preview_to_aseprite).pack(side=tk.RIGHT)
+        ttk.Button(prev_actions, text="👾 Aseprite (PNG)", command=self._send_preview_to_aseprite).pack(side=tk.RIGHT, padx=(3, 0))
+        ttk.Button(prev_actions, text="🎨 Photoshop (PNG)", command=self._send_preview_to_photoshop).pack(side=tk.RIGHT)
 
         exp_box = ttk.LabelFrame(right_frame, text=" 3. Output & PDF Compilation Options ", padding="8")
         exp_box.pack(fill=tk.X)
@@ -3156,12 +3157,32 @@ class CapcomArcExtractorWindow:
             messagebox.showinfo("No Preview Loaded", "Click any gallery in the list first to preview an artwork.", parent=self.top)
             return
         entry = self.preview_entries[self.preview_idx]
-        png_path = dnd_helper.export_page_as_png(self.preview_pil, entry["name"], self.preview_idx + 1)
+        png_path = dnd_helper.export_page_as_png(
+            self.preview_pil,
+            page_number=self.preview_idx + 1,
+            book_title=entry["name"],
+        )
         ok, msg = dnd_helper.open_images_in_aseprite([png_path])
         if ok:
-            self._log(f"👾 Sent game artwork '{entry['name']}' to Aseprite.")
+            self._log(f"👾 Sent game artwork '{entry['name']}' (PNG) to Aseprite.")
         else:
             messagebox.showwarning("Aseprite Not Found", msg, parent=self.top)
+
+    def _send_preview_to_photoshop(self):
+        if self.preview_pil is None or not self.preview_entries:
+            messagebox.showinfo("No Preview Loaded", "Click any gallery in the list first to preview an artwork.", parent=self.top)
+            return
+        entry = self.preview_entries[self.preview_idx]
+        png_path = dnd_helper.export_page_as_png(
+            self.preview_pil,
+            page_number=self.preview_idx + 1,
+            book_title=entry["name"],
+        )
+        ok, msg = dnd_helper.open_images_in_photoshop([png_path], book_title=entry["name"])
+        if ok:
+            self._log(f"🎨 Sent game artwork '{entry['name']}' (PNG) to Photoshop.")
+        else:
+            messagebox.showinfo("Photoshop PNG Export", msg, parent=self.top)
 
     # ==========================================================
     # OUTPUT DIRECTORY & BATCH EXTRACTION
