@@ -1492,6 +1492,7 @@ class _ComicReaderBase:
 
     def _show_canvas_context_menu(self, event):
         menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="🖥️ Copy Page to Desktop (PNG)", command=self.copy_current_page_to_desktop)
         menu.add_command(label="🎨 Open Page in Photoshop (PNG)", command=self.open_current_in_photoshop)
         menu.add_command(label="🖌️ Open Page in Clip Studio Paint (PNG)", command=self.open_current_in_clip_studio)
         menu.add_command(label="👾 Import Page to Aseprite (PNG)", command=self.open_current_in_aseprite)
@@ -1610,15 +1611,30 @@ class _ComicReaderBase:
         except Exception as err:
             messagebox.showerror("Clip Studio Error", str(err), parent=self)
 
-    def drag_specific_pages_as_png(self, pages: List[int]):
-        """Initiates Windows OLE drag-and-drop with lossless 300 DPI PNG(s) for specified page indices."""
+    def copy_current_page_to_desktop(self):
+        """Copies active page(s) as lossless 300 DPI .png file(s) directly onto the Windows Desktop."""
         try:
-            self.lbl_footer.config(text="📤 Preparing lossless 300 DPI PNG for drag & drop...")
+            png_paths = self._export_current_to_temp_pngs()
+            copied = dnd_helper.copy_files_to_desktop(png_paths)
+            if copied:
+                names = ", ".join(p.name for p in copied[:2])
+                self.lbl_footer.config(text=f"🖥️ Copied lossless 300 DPI PNG to Desktop: {names}")
+        except Exception as err:
+            messagebox.showerror("Copy to Desktop Error", str(err), parent=self)
+
+    def drag_specific_pages_as_png(self, pages: List[int]):
+        """Initiates Windows Shell drag-and-drop with lossless 300 DPI PNG(s) for Desktop, Photoshop, or other PDFs."""
+        try:
+            self.lbl_footer.config(text="📤 Dragging lossless 300 DPI PNG — drop on Desktop to Copy or onto another PDF!")
             self.update_idletasks()
             png_paths = self._export_pages_to_temp_pngs(pages)
-            dropped = dnd_helper.start_file_drag([str(p) for p in png_paths])
+            try:
+                src_hwnd = int(self.winfo_toplevel().winfo_id())
+            except Exception:
+                src_hwnd = None
+            dropped = dnd_helper.start_file_drag([str(p) for p in png_paths], source_hwnd=src_hwnd)
             if dropped and self.winfo_exists():
-                self.lbl_footer.config(text=f"📤 Dropped {len(png_paths)} lossless PNG page(s)!")
+                self.lbl_footer.config(text=f"🖥️ Copied / dropped {len(png_paths)} lossless PNG page(s)!")
             elif self.winfo_exists():
                 self.lbl_footer.config(text="PNG drag cancelled.")
         except Exception as err:

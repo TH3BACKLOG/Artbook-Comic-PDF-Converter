@@ -1179,6 +1179,18 @@ class PDFConverterApp:
         self.editor_book2_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_editor2_combo_chosen())
         ttk.Button(self.editor_split_bar, text="📂 Open 2nd PDF...", command=self._browse_pdf_for_split_editor).pack(side=tk.LEFT, padx=2)
         ttk.Button(self.editor_split_bar, text="📁 2nd Folder...", command=self._browse_folder_for_split_editor).pack(side=tk.LEFT, padx=2)
+        ttk.Button(
+            self.editor_split_bar,
+            text="💾 Save Both PDFs",
+            style="Primary.TButton",
+            command=self.save_both_split_pdfs,
+        ).pack(side=tk.LEFT, padx=4)
+        ttk.Button(
+            self.editor_split_bar,
+            text="↗ Pop Out 2nd",
+            style="Action.TButton",
+            command=self._popout_second_editor_book,
+        ).pack(side=tk.LEFT, padx=2)
         ttk.Button(self.editor_split_bar, text="✕ Close 2nd PDF", style="Danger.TButton", command=self.close_split_editor_view).pack(side=tk.LEFT, padx=4)
 
         self.editor_host_frame = ttk.Frame(self.tab_editor)
@@ -1563,7 +1575,26 @@ class PDFConverterApp:
         )
         self.embedded_editor_panel_right.pack(fill=tk.BOTH, expand=True)
         self.editor_book2_var.set(str(book_path))
-        self.log(f"📖⇄📖 Opened '{book_path.name}' in Right Split Editor — drag pages freely between Left & Right PDFs!")
+        self.log(f"📖⇄📖 Opened '{book_path.name}' side-by-side — drag pages between PDFs to MOVE them, or drag to Desktop to COPY PNG!")
+
+    def save_both_split_pdfs(self):
+        """Compiles & saves both Left and Right open PDFs in Split View."""
+        saved_any = False
+        for ed in (self.embedded_editor_panel, self.embedded_editor_panel_right):
+            if ed is not None and ed.winfo_exists() and not ed._is_loading and ed.pages:
+                ed.save_pdf()
+                saved_any = True
+        if not saved_any:
+            messagebox.showinfo("Save Both PDFs", "Open two PDFs in Split View first.", parent=self.root)
+
+    def _popout_second_editor_book(self):
+        target = self.embedded_editor_panel_right.book_source if self.embedded_editor_panel_right else None
+        if target and Path(target).exists():
+            from book_editor import BookEditorWindow
+            win = BookEditorWindow(self.root, target, dark_mode=self.dark_mode, on_save_callback=lambda _s: self.scan_books())
+            win.focus_set()
+        else:
+            self._browse_pdf_for_split_editor()
 
     def _on_reader_combo_chosen(self):
         val = self.reader_book_var.get()
@@ -2952,18 +2983,55 @@ class PDFConverterApp:
         if not sel:
             self.program_notebook.select(self.tab_editor)
             return
-        self.load_book_in_editor_tab(Path(sel[0]), switch_tab=True)
         if len(sel) >= 2 and Path(sel[1]).exists():
+            self.load_book_in_editor_tab(Path(sel[0]), switch_tab=True)
             self.load_second_book_in_split_editor(Path(sel[1]), switch_tab=False)
+            return
+        chosen = Path(sel[0])
+        # If Book 1 is already open on a different book, open this 2nd book side-by-side so BOTH are open in Edit!
+        if (
+            self.embedded_editor_panel is not None
+            and self.embedded_editor_panel.book_source.resolve() != chosen.resolve()
+        ):
+            self.load_second_book_in_split_editor(chosen, switch_tab=True)
+        else:
+            self.load_book_in_editor_tab(chosen, switch_tab=True)
 
     def open_selected_pdf_in_editor(self):
         sel = self.pdf_tree.selection()
         if not sel:
             self.program_notebook.select(self.tab_editor)
             return
-        self.load_book_in_editor_tab(Path(sel[0]), switch_tab=True)
         if len(sel) >= 2 and Path(sel[1]).exists():
+            self.load_book_in_editor_tab(Path(sel[0]), switch_tab=True)
             self.load_second_book_in_split_editor(Path(sel[1]), switch_tab=False)
+            return
+        chosen = Path(sel[0])
+        # If PDF 1 is already open in Edit on a different PDF, automatically open PDF 2 side-by-side!
+        if (
+            self.embedded_editor_panel is not None
+            and self.embedded_editor_panel.book_source.resolve() != chosen.resolve()
+        ):
+            self.load_second_book_in_split_editor(chosen, switch_tab=True)
+        else:
+            self.load_book_in_editor_tab(chosen, switch_tab=True)
+
+    def popout_selected_in_editor_window(self, from_folders: bool = False):
+        tree = self.folder_tree if from_folders else self.pdf_tree
+        sel = tree.selection()
+        if not sel:
+            return
+        from book_editor import BookEditorWindow
+        for iid in sel[:2]:
+            p = Path(iid)
+            if p.exists():
+                win = BookEditorWindow(
+                    self.root,
+                    p,
+                    dark_mode=self.dark_mode,
+                    on_save_callback=lambda _s: self.scan_books(),
+                )
+                win.focus_set()
 
     def open_selected_pdf_in_split_editor(self):
         sel = self.pdf_tree.selection()
@@ -3325,8 +3393,8 @@ class PDFConverterApp:
         menu.add_command(label="🌐 Send Selected to Translator Tab", command=self.send_selected_folders_to_translator)
         menu.add_separator()
         menu.add_command(label="📖 Read in Comic Reader Tab", command=self.open_selected_folder_in_reader)
-        menu.add_command(label="✏️ Rearrange Pages in Editor Tab", command=self.open_selected_folder_in_editor)
-        menu.add_command(label="📖⇄📖 Open as 2nd Book in Split Editor", command=self.open_selected_folder_in_split_editor)
+        menu.add_command(label="✏️ Edit Pages (Opens Side-by-Side if 1st Book Open)", command=self.open_selected_folder_in_editor)
+        menu.add_command(label="↗ Open in Separate Floating Edit Window", command=lambda: self.popout_selected_in_editor_window(from_folders=True))
         menu.add_command(label="🧩 Open in Sprite & Anatomy Studio", command=lambda p=Path(iid): self.open_sprite_anatomy_studio(p))
         menu.add_command(label="🎨 Open Image(s) in Photoshop (PNG)...", command=self.open_selected_folder_in_photoshop)
         menu.add_command(label="🖌️ Open Image(s) in Clip Studio Paint (PNG)...", command=self.open_selected_folder_in_clip_studio)
@@ -3355,8 +3423,8 @@ class PDFConverterApp:
 
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label="📖 Read in Comic Reader Tab", command=self.open_selected_pdf_in_reader)
-        menu.add_command(label="✏️ Rearrange Pages in Editor Tab", command=self.open_selected_pdf_in_editor)
-        menu.add_command(label="📖⇄📖 Open as 2nd PDF in Split Editor (Drag Pages Across PDFs)", command=self.open_selected_pdf_in_split_editor)
+        menu.add_command(label="✏️ Edit Pages (Opens Side-by-Side if 1st PDF Open)", command=self.open_selected_pdf_in_editor)
+        menu.add_command(label="↗ Open in Separate Floating Edit Window", command=lambda: self.popout_selected_in_editor_window(from_folders=False))
         menu.add_command(label="🌐 Send to Translator Tab", command=self.send_selected_pdfs_to_translator)
         menu.add_command(label="✨ Upgrade to 300 DPI PDF", command=self.start_pdf_high_dpi_rerender)
         menu.add_separator()

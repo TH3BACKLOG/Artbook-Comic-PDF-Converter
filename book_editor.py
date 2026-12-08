@@ -58,8 +58,8 @@ SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".tif
 
 # Global registry of live BookEditor instances in the current process for direct cross-PDF drag-and-drop
 _ACTIVE_EDITORS: List["_BookEditorBase"] = []
-# Tracks the editor currently originating an outbound Windows OLE file drag to prevent accidental self-drop
-_ACTIVE_EXTERNAL_DRAG_SOURCE: Optional["_BookEditorBase"] = None
+# Tracks active outbound Windows Shell OLE file drag metadata (source editor, page indices, move vs copy)
+_ACTIVE_EXTERNAL_DRAG_INFO: Optional[dict] = None
 
 
 def get_active_editors() -> List["_BookEditorBase"]:
@@ -271,13 +271,15 @@ class _BookEditorBase:
         self._is_loading = False
         self._closed = False
 
-        # Drag & auto-scroll state (intra-PDF, cross-PDF, and external OLE PNG drag-out)
+        # Drag & auto-scroll state (intra-PDF, cross-PDF Move/Copy, and external Desktop/App PNG Copy)
+        self.cross_pdf_move_mode = True  # Default: Move pages when dragging from one edited PDF to another
         self.dragged_card_index: Optional[int] = None
         self._collapse_selection_on_click: Optional[int] = None
         self.drag_start_x = 0
         self.drag_start_y = 0
         self._drag_mouse_xy: Tuple[int, int] = (0, 0)
         self._drag_screen_xy: Tuple[int, int] = (0, 0)
+        self._drag_ctrl_held = False
         self.is_dragging = False
         self._hover_target_editor: Optional["_BookEditorBase"] = None
         self._external_drag_triggered = False
@@ -294,8 +296,24 @@ class _BookEditorBase:
 
         if not self._is_embedded_panel:
             self.title(f"Visual Page Rearranger & Cover Editor - {self.book_source.name}")
-            self.geometry("1160x760")
-            self.minsize(820, 520)
+            self.minsize(720, 500)
+            other_windows = [
+                ed for ed in get_active_editors()
+                if ed is not self and not ed._is_embedded_panel
+            ]
+            if other_windows:
+                # Auto-tile both Edit windows side-by-side with Desktop margin visible for Desktop drag-copy!
+                try:
+                    sw = self.winfo_screenwidth()
+                    sh = max(580, self.winfo_screenheight() - 95)
+                    half_w = max(620, (sw - 60) // 2)
+                    first_win = other_windows[0]
+                    first_win.geometry(f"{half_w}x{sh}+12+16")
+                    self.geometry(f"{half_w}x{sh}+{half_w + 28}+16")
+                except Exception:
+                    self.geometry("1100x740")
+            else:
+                self.geometry("1120x740")
 
         self._setup_theme()
         self._build_ui()
@@ -359,7 +377,7 @@ class _BookEditorBase:
 
         self.lbl_status = tk.Label(
             title_frame,
-            text="Tip: Drag pages between open PDFs to copy pages across books, or drag out into Photoshop/CSP as lossless PNG!",
+            text="Tip: Drag pages to another open PDF to MOVE them (Ctrl+Drag = Copy) • Drag to Desktop to COPY as lossless PNG!",
             font=("Segoe UI", 8),
             bg=self.bg_color,
             fg=self.text_muted,
@@ -529,6 +547,20 @@ class _BookEditorBase:
         )
         self.btn_delete.pack(side=tk.LEFT, padx=2)
 
+        self.btn_cross_mode = tk.Button(
+            tool_bar,
+            text="✂️ PDF⇄PDF: Move",
+            command=self.toggle_cross_pdf_transfer_mode,
+            font=("Segoe UI", 9, "bold"),
+            bg="#d97706" if self.dark_mode else "#b45309",
+            fg="white",
+            relief=tk.FLAT,
+            padx=7,
+            pady=3,
+            cursor="hand2",
+        )
+        self.btn_cross_mode.pack(side=tk.LEFT, padx=4)
+
         # Creative App Integration on Right (Lossless PNG output for Photoshop, Clip Studio & Aseprite)
         ps_box = tk.Frame(tool_bar, bg=self.card_bg)
         ps_box.pack(side=tk.RIGHT)
@@ -608,6 +640,37 @@ class _BookEditorBase:
         self.bind("<Delete>", lambda e: self.delete_selected())
         self.bind("<Left>", lambda e: self.move_selected(-1))
         self.bind("<Right>", lambda e: self.move_selected(1))
+
+    def toggle_cross_pdf_transfer_mode(self):
+        """Toggles whether dragging pages between two open PDFs Moves them (default) or Copies them."""
+        self.cross_pdf_move_mode = not self.cross_pdf_move_mode
+        if self.cross_pdf_move_mode:
+            self.btn_cross_mode.config(
+                text="✂️ PDF⇄PDF: Move",
+                bg="#d97706" if self.dark_mode else "#b45309",
+            )
+            self.lbl_status.config(
+                text="Cross-PDF Drag Mode: ✂️ MOVE (dragging pages to another edited PDF moves them; dragging to Desktop still copies PNG)."
+            )
+        else:
+            self.btn_cross_mode.config(
+                text="📋 PDF⇄PDF: Copy",
+                bg="#15803d" if self.dark_mode else "#166534",
+            )
+            self.lbl_status.config(
+                text="Cross-PDF Drag Mode: 📋 COPY (dragging pages to another edited PDF duplicates them without removing from source)."
+            )
+        # Keep sibling active editors synced to the same Move/Copy toggle for consistency
+        for ed in get_active_editors():
+            if ed is not self and ed.cross_pdf_move_mode != self.cross_pdf_move_mode:
+                ed.cross_pdf_move_mode = self.cross_pdf_move_mode
+                if hasattr(ed, "btn_cross_mode") and ed.btn_cross_mode.winfo_exists():
+                    ed.btn_cross_mode.config(
+                        text="✂️ PDF⇄PDF: Move" if self.cross_pdf_move_mode else "📋 PDF⇄PDF: Copy",
+                        bg=("#d97706" if ed.dark_mode else "#b45309")
+                        if self.cross_pdf_move_mode
+                        else ("#15803d" if ed.dark_mode else "#166534"),
+                    )
 
     def open_second_pdf_window(self):
         """Opens a second PDF or scan folder in a side-by-side BookEditorWindow for cross-PDF drag & drop."""
@@ -1060,6 +1123,10 @@ class _BookEditorBase:
         sel_cnt = len(self.selected_indices)
         menu = tk.Menu(self, tearoff=0)
         menu.add_command(
+            label=f"🖥️ Copy {sel_cnt} Selected Page(s) to Desktop (PNG)",
+            command=self.copy_selected_to_desktop,
+        )
+        menu.add_command(
             label=f"🎨 Open {sel_cnt} Selected Page(s) in Photoshop (PNG)",
             command=self.open_selected_in_photoshop,
         )
@@ -1076,13 +1143,17 @@ class _BookEditorBase:
             command=self.export_selected_pages_to_png_folder,
         )
 
-        # Quick "Copy Selected Page(s) to Other Open PDF" submenu when another PDF editor is open!
+        # Quick Move / Copy to Other Open PDF actions when another PDF editor is open!
         other_editors = [ed for ed in get_active_editors() if ed is not self]
         if other_editors:
             menu.add_separator()
             for other in other_editors:
                 menu.add_command(
-                    label=f"📥 Copy {sel_cnt} Page(s) into '{other.book_source.name}'",
+                    label=f"✂️ Move {sel_cnt} Page(s) to '{other.book_source.name}'",
+                    command=lambda target=other: self.move_selected_pages_to_editor(target),
+                )
+                menu.add_command(
+                    label=f"📥 Copy {sel_cnt} Page(s) to '{other.book_source.name}'",
                     command=lambda target=other: self.copy_selected_pages_to_editor(target),
                 )
 
@@ -1133,26 +1204,41 @@ class _BookEditorBase:
             )
             self.canvas.tag_lower(bg_id, tid)
 
+    def _is_effective_cross_pdf_move(self, ctrl_held: Optional[bool] = None) -> bool:
+        if ctrl_held is None:
+            ctrl_held = self._drag_ctrl_held
+        if ctrl_held:
+            return False
+        return bool(self.cross_pdf_move_mode)
+
     def _update_cross_editor_drag_visuals(self, target_ed: "_BookEditorBase", tx: int, ty: int):
-        """Draws a live green insertion indicator on the target PDF editor during cross-PDF drag."""
+        """Draws a live Move (amber) or Copy (green) insertion indicator on the target PDF editor."""
         if not target_ed.canvas.winfo_exists():
             return
         target_ed.canvas.delete("drag_indicator")
         slot_idx, line_coords = target_ed._get_drop_slot_at_pos(tx, ty)
+        is_move = self._is_effective_cross_pdf_move()
+        line_col = "#f59e0b" if is_move else "#22c55e"
+        box_fill = "#b45309" if is_move else "#15803d"
+        box_outline = "#fcd34d" if is_move else "#4ade80"
+
         if line_coords is not None:
             lx, ly1, ly2 = line_coords
             target_ed.canvas.create_line(
                 lx, ly1, lx, ly2,
-                fill="#22c55e", width=5, tags="drag_indicator",
+                fill=line_col, width=5, tags="drag_indicator",
             )
             target_ed.canvas.create_oval(
                 lx - 6, ly1 - 5, lx + 6, ly1 + 7,
-                fill="#22c55e", outline="#ffffff", width=1, tags="drag_indicator",
+                fill=line_col, outline="#ffffff", width=1, tags="drag_indicator",
             )
         cnt = len(self.selected_indices)
         cx = target_ed.canvas.canvasx(tx)
         cy = target_ed.canvas.canvasy(ty)
-        badge_lbl = f"📥 Insert {cnt} page(s) at Page {slot_idx + 1}"
+        if is_move:
+            badge_lbl = f"✂️ Move {cnt} page(s) to Page {slot_idx + 1}  (Ctrl = Copy)"
+        else:
+            badge_lbl = f"📥 Copy {cnt} page(s) to Page {slot_idx + 1}"
         tid = target_ed.canvas.create_text(
             cx + 16,
             cy + 14,
@@ -1166,7 +1252,7 @@ class _BookEditorBase:
         if bbox:
             bg_id = target_ed.canvas.create_rectangle(
                 bbox[0] - 7, bbox[1] - 4, bbox[2] + 7, bbox[3] + 4,
-                fill="#15803d", outline="#4ade80", width=2, tags="drag_indicator",
+                fill=box_fill, outline=box_outline, width=2, tags="drag_indicator",
             )
             target_ed.canvas.tag_lower(bg_id, tid)
 
@@ -1192,8 +1278,8 @@ class _BookEditorBase:
             outline="#00b4ff", width=2, dash=(5, 3), tags="marquee_rect",
         )
 
-    def _is_screen_pos_outside_all_editor_windows(self, x_root: int, y_root: int, margin: int = 18) -> bool:
-        """Returns True when cursor has been dragged clear of all active BookEditor toplevel windows."""
+    def _is_screen_pos_outside_all_editor_windows(self, x_root: int, y_root: int, margin: int = 2) -> bool:
+        """Returns True as soon as cursor leaves all active BookEditor toplevel windows (e.g. onto Desktop)."""
         checked_tops = set()
         for ed in get_active_editors():
             try:
@@ -1211,13 +1297,40 @@ class _BookEditorBase:
                 continue
         return True
 
+    def _remove_moved_indices(self, moved_indices: List[int], target_name: str = "other PDF"):
+        """Removes pages that were moved into another PDF editor, updating selection and modified flag."""
+        if self._closed or not self.winfo_exists():
+            return
+        valid = sorted({i for i in moved_indices if 0 <= i < len(self.pages)}, reverse=True)
+        if not valid:
+            return
+        for idx in valid:
+            self.pages.pop(idx)
+
+        if self.pages:
+            next_sel = min(min(valid), len(self.pages) - 1)
+            self.selected_indices = {next_sel}
+            self.last_selected_index = next_sel
+        else:
+            self.selected_indices.clear()
+            self.last_selected_index = None
+
+        self.is_modified = True
+        self.render_grid()
+        self.lbl_status.config(
+            text=f"✂️ Moved {len(valid)} page(s) out to '{target_name}' ({len(self.pages)} remaining). Click Save to update this PDF."
+        )
+
     def _start_outbound_png_ole_drag(self):
         """
         Exports selected page(s) to lossless 300 DPI PNG files and hands off the active drag
-        gesture to Windows OLE DoDragDrop so dropping onto Photoshop, Clip Studio Paint,
-        Aseprite, File Explorer, or a separate PDF window outputs crisp PNGs.
+        gesture to Windows Shell SHDoDragDrop:
+        - Dropping onto Windows Desktop / File Explorer / Photoshop COPIES the lossless PNG(s)
+          while keeping all pages in this PDF intact.
+        - Dropping onto another open BookEditor window (even across a Desktop gap or second process)
+          inserts the page(s) into that PDF and MOVES them out of this PDF (unless in Copy mode / Ctrl).
         """
-        global _ACTIVE_EXTERNAL_DRAG_SOURCE
+        global _ACTIVE_EXTERNAL_DRAG_INFO
         if self._external_drag_triggered or dnd_helper.is_ole_drag_active():
             return
 
@@ -1225,6 +1338,7 @@ class _BookEditorBase:
         if not indices:
             return
 
+        should_move_if_editor = self._is_effective_cross_pdf_move()
         self._external_drag_triggered = True
         self._stop_autoscroll()
         self.canvas.delete("drag_indicator")
@@ -1233,33 +1347,61 @@ class _BookEditorBase:
         self.dragged_card_index = None
 
         try:
-            self.lbl_status.config(text=f"📤 Exporting {len(indices)} page(s) as lossless 300 DPI PNG for drag & drop...")
+            self.lbl_status.config(
+                text=f"📤 Dragging {len(indices)} lossless 300 DPI PNG page(s) — drop on Desktop to Copy, or onto another PDF to Move..."
+            )
             self.update_idletasks()
             png_paths = self._export_indices_to_temp_pngs(indices)
             if not png_paths:
                 return
 
-            _ACTIVE_EXTERNAL_DRAG_SOURCE = self
             try:
-                dropped = dnd_helper.start_file_drag(png_paths)
+                src_hwnd = int(self.winfo_toplevel().winfo_id())
+            except Exception:
+                src_hwnd = None
+
+            drag_info = {
+                "source": self,
+                "indices": list(indices),
+                "move": should_move_if_editor,
+                "handled_by_editor": False,
+            }
+            _ACTIVE_EXTERNAL_DRAG_INFO = drag_info
+            try:
+                dropped = dnd_helper.start_file_drag(png_paths, source_hwnd=src_hwnd)
             finally:
-                # Delay clearing briefly so any WM_DROPFILES posted back to self on self-drop is ignored
-                self.after(150, self._clear_external_drag_source)
+                # Keep drag_info alive briefly so queued WM_DROPFILES (after(10, ...)) on a target editor sees it
+                self.after(180, lambda info=drag_info: self._clear_external_drag_info(info))
 
             if dropped and self.winfo_exists():
-                self.lbl_status.config(
-                    text=f"📤 Dropped {len(png_paths)} lossless PNG page(s) into target app / PDF!"
-                )
+                # Check if dropped onto a separate OS process running BookEditorWindow
+                drop_hwnd, drop_title = dnd_helper.get_top_window_at_cursor()
+                if (
+                    not drag_info["handled_by_editor"]
+                    and should_move_if_editor
+                    and drop_hwnd
+                    and src_hwnd
+                    and drop_hwnd != src_hwnd
+                    and "Visual Page Rearranger & Cover Editor" in drop_title
+                ):
+                    target_lbl = drop_title.split(" - ", 1)[-1] if " - " in drop_title else "2nd PDF"
+                    self.after(40, lambda idx_list=list(indices), tl=target_lbl: self._remove_moved_indices(idx_list, tl))
+                elif not drag_info["handled_by_editor"]:
+                    self.lbl_status.config(
+                        text=f"🖥️ Copied {len(png_paths)} lossless 300 DPI PNG image(s) to Desktop / target app!"
+                    )
             elif self.winfo_exists():
-                self.lbl_status.config(text="External PNG drag cancelled.")
+                self.lbl_status.config(text="Drag cancelled.")
         except Exception as err:
             if self.winfo_exists():
                 self.lbl_status.config(text=f"Drag export error: {err}")
+        finally:
+            self._external_drag_triggered = False
 
-    def _clear_external_drag_source(self):
-        global _ACTIVE_EXTERNAL_DRAG_SOURCE
-        if _ACTIVE_EXTERNAL_DRAG_SOURCE is self:
-            _ACTIVE_EXTERNAL_DRAG_SOURCE = None
+    def _clear_external_drag_info(self, info: dict):
+        global _ACTIVE_EXTERNAL_DRAG_INFO
+        if _ACTIVE_EXTERNAL_DRAG_INFO is info:
+            _ACTIVE_EXTERNAL_DRAG_INFO = None
 
     def _on_canvas_drag(self, event):
         if self._external_drag_triggered or dnd_helper.is_ole_drag_active():
@@ -1267,6 +1409,7 @@ class _BookEditorBase:
 
         self._drag_mouse_xy = (event.x, event.y)
         self._drag_screen_xy = (event.x_root, event.y_root)
+        self._drag_ctrl_held = bool(event.state & 0x0004)
 
         if self._is_marquee_selecting:
             self._update_marquee_visuals(event.x, event.y)
@@ -1287,7 +1430,7 @@ class _BookEditorBase:
         if not self.is_dragging:
             return
 
-        # Alt+Drag immediately starts an external lossless PNG OLE drag (e.g. to Photoshop behind window)
+        # Alt+Drag immediately starts an external lossless PNG drag (e.g. to Desktop or Photoshop)
         alt_held = bool(event.state & 0x20000)
         if alt_held and dist > 14:
             self._start_outbound_png_ole_drag()
@@ -1305,8 +1448,7 @@ class _BookEditorBase:
             self._update_cross_editor_drag_visuals(target_ed, tx, ty)
             return
 
-        # Cursor is not over another BookEditor — check if dragged outside all BookEditor windows
-        # (e.g., toward Adobe Photoshop, Clip Studio Paint, Aseprite, or File Explorer)
+        # Cursor left all BookEditor windows (e.g., dragged onto Desktop, File Explorer, or Photoshop)
         if target_ed is None and self._is_screen_pos_outside_all_editor_windows(event.x_root, event.y_root):
             self._start_outbound_png_ole_drag()
             return
@@ -1315,17 +1457,24 @@ class _BookEditorBase:
         self._clear_cross_editor_visuals()
         self._update_drag_visuals(event.x, event.y)
 
-    def copy_selected_pages_to_editor(
+    def transfer_selected_pages_to_editor(
         self,
         target_ed: "_BookEditorBase",
         insert_slot: Optional[int] = None,
+        move: Optional[bool] = None,
     ):
-        """Copies currently selected page(s) from this PDF into target_ed as lossless 300 DPI PNGs."""
+        """
+        Moves (default) or Copies currently selected page(s) from this PDF into target_ed
+        as independent lossless 300 DPI PNG pages.
+        """
         if target_ed is self or target_ed._closed or not target_ed.winfo_exists():
             return
         moving_indices = sorted(i for i in self.selected_indices if 0 <= i < len(self.pages))
         if not moving_indices:
             return
+
+        if move is None:
+            move = self._is_effective_cross_pdf_move()
 
         if insert_slot is None:
             insert_slot = (
@@ -1335,7 +1484,8 @@ class _BookEditorBase:
             )
         insert_slot = max(0, min(insert_slot, len(target_ed.pages)))
 
-        self.lbl_status.config(text=f"📤 Copying {len(moving_indices)} page(s) to '{target_ed.book_source.name}'...")
+        verb = "Moving" if move else "Copying"
+        self.lbl_status.config(text=f"📤 {verb} {len(moving_indices)} page(s) to '{target_ed.book_source.name}'...")
         self.update_idletasks()
 
         cloned_items: List[PageItem] = []
@@ -1353,17 +1503,40 @@ class _BookEditorBase:
         target_ed._scroll_card_into_view(insert_slot)
 
         cnt = len(cloned_items)
-        target_ed.lbl_status.config(
-            text=f"📥 Inserted {cnt} page(s) from '{self.book_source.name}' at Page {insert_slot + 1}! Click Save to compile."
-        )
-        self.lbl_status.config(
-            text=f"📤 Copied {cnt} page(s) into '{target_ed.book_source.name}' (at Page {insert_slot + 1})."
-        )
+        if move:
+            self._remove_moved_indices(moving_indices, target_name=target_ed.book_source.name)
+            target_ed.lbl_status.config(
+                text=f"✂️ Moved {cnt} page(s) from '{self.book_source.name}' to Page {insert_slot + 1}! Click Save on both PDFs."
+            )
+        else:
+            target_ed.lbl_status.config(
+                text=f"📥 Copied {cnt} page(s) from '{self.book_source.name}' to Page {insert_slot + 1}! Click Save to compile."
+            )
+            self.lbl_status.config(
+                text=f"📤 Copied {cnt} page(s) into '{target_ed.book_source.name}' (at Page {insert_slot + 1})."
+            )
+
+    def move_selected_pages_to_editor(
+        self,
+        target_ed: "_BookEditorBase",
+        insert_slot: Optional[int] = None,
+    ):
+        """Moves currently selected page(s) from this PDF into target_ed (removing them from this PDF)."""
+        self.transfer_selected_pages_to_editor(target_ed, insert_slot=insert_slot, move=True)
+
+    def copy_selected_pages_to_editor(
+        self,
+        target_ed: "_BookEditorBase",
+        insert_slot: Optional[int] = None,
+    ):
+        """Copies currently selected page(s) from this PDF into target_ed without removing from this PDF."""
+        self.transfer_selected_pages_to_editor(target_ed, insert_slot=insert_slot, move=False)
 
     def _on_canvas_release(self, event):
         self._stop_autoscroll()
         self.canvas.delete("drag_indicator")
         self.canvas.delete("marquee_rect")
+        self._drag_ctrl_held = bool(event.state & 0x0004)
 
         if self._external_drag_triggered:
             self._external_drag_triggered = False
@@ -1385,8 +1558,9 @@ class _BookEditorBase:
                 tx = event.x_root - target_ed.canvas.winfo_rootx()
                 ty = event.y_root - target_ed.canvas.winfo_rooty()
                 insert_slot, _ = target_ed._get_drop_slot_at_pos(tx, ty)
+                do_move = self._is_effective_cross_pdf_move(ctrl_held=bool(event.state & 0x0004))
                 self._clear_cross_editor_visuals()
-                self.copy_selected_pages_to_editor(target_ed, insert_slot=insert_slot)
+                self.transfer_selected_pages_to_editor(target_ed, insert_slot=insert_slot, move=do_move)
             else:
                 self._clear_cross_editor_visuals()
                 insert_slot, _ = self._get_drop_slot_at_pos(event.x, event.y)
@@ -1625,8 +1799,9 @@ class _BookEditorBase:
         return (max(self.selected_indices) + 1) if self.selected_indices else len(self.pages)
 
     def on_files_dropped(self, file_paths: List[str], insert_at: Optional[int] = None):
+        drag_info = _ACTIVE_EXTERNAL_DRAG_INFO
         # Ignore accidental self-drop when an outbound OLE drag is released back onto the same PDF editor
-        if _ACTIVE_EXTERNAL_DRAG_SOURCE is self:
+        if drag_info is not None and drag_info.get("source") is self:
             return
 
         if insert_at is None:
@@ -1641,17 +1816,14 @@ class _BookEditorBase:
                 ext = p.suffix.lower()
                 if ext in SUPPORTED_IMAGE_EXTS:
                     try:
-                        # Convert non-PNG dropped images into safe lossless PNG copies in DRAG_TEMP_DIR
-                        # so source files remain unlocked and standardized as PNG
-                        if ext != ".png":
-                            unique_tag = f"added_{int(time.time() * 1000) % 1000000}"
-                            staged_png = dnd_helper.export_page_as_png(
-                                p,
-                                page_number=added_count + 1,
-                                book_title=f"{p.stem}_{unique_tag}",
-                            )
-                        else:
-                            staged_png = p
+                        # Clone/convert dropped images into unique lossless PNG copies in DRAG_TEMP_DIR
+                        # so source files remain unlocked and independent
+                        unique_tag = f"drop_{int(time.time() * 1000) % 1000000}"
+                        staged_png = dnd_helper.export_page_as_png(
+                            p,
+                            page_number=added_count + 1,
+                            book_title=f"{p.stem}_{unique_tag}",
+                        )
 
                         with Image.open(staged_png) as im:
                             im.load()
@@ -1703,6 +1875,18 @@ class _BookEditorBase:
             self.is_modified = True
             self.render_grid()
             self._scroll_card_into_view(start_slot)
+
+            # If this drop came from another open BookEditor window across a Desktop gap, complete the MOVE!
+            if drag_info is not None and drag_info.get("source") is not None and drag_info.get("source") is not self:
+                drag_info["handled_by_editor"] = True
+                src_ed = drag_info["source"]
+                if drag_info.get("move"):
+                    src_ed._remove_moved_indices(drag_info.get("indices", []), target_name=self.book_source.name)
+                    self.lbl_status.config(
+                        text=f"✂️ Moved {added_count} page(s) from '{src_ed.book_source.name}' to Page {start_slot + 1}! Click Save on both PDFs."
+                    )
+                    return
+
             self.lbl_status.config(
                 text=f"📥 Inserted {added_count} page(s) at Page {start_slot + 1}! Click Save to compile."
             )
@@ -1734,6 +1918,22 @@ class _BookEditorBase:
         for idx in indices:
             png_paths.append(self.pages[idx].export_to_png(stem, idx + 1, dpi=300))
         return png_paths
+
+    def copy_selected_to_desktop(self):
+        """Copies all selected page(s) as lossless 300 DPI .png files directly onto the Windows Desktop."""
+        indices = self._get_selected_or_first_indices()
+        if not indices:
+            return
+        try:
+            png_paths = self._export_indices_to_temp_pngs(indices)
+            copied = dnd_helper.copy_files_to_desktop(png_paths)
+            if copied:
+                names = ", ".join(p.name for p in copied[:2]) + ("…" if len(copied) > 2 else "")
+                self.lbl_status.config(
+                    text=f"🖥️ Copied {len(copied)} lossless 300 DPI PNG image(s) to Desktop ({names})!"
+                )
+        except Exception as err:
+            messagebox.showerror("Copy to Desktop Error", str(err), parent=self)
 
     def open_selected_in_aseprite(self):
         """Exports all selected page(s) as lossless 300 DPI PNGs and imports them directly into Aseprite."""

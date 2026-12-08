@@ -71,9 +71,41 @@ try:
 except ImportError:
     img2pdf = None
 
-# Windows shell32 & user32 signatures (64-bit pointer safe)
+# Windows shell32, user32, ole32 & kernel32 signatures (64-bit pointer safe)
 shell32 = ctypes.windll.shell32
 user32 = ctypes.windll.user32
+ole32 = ctypes.windll.ole32
+kernel32 = ctypes.windll.kernel32
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_uint32),
+        ("Data2", ctypes.c_uint16),
+        ("Data3", ctypes.c_uint16),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+IID_IDataObject_GUID = _GUID(
+    0x0000010E, 0x0000, 0x0000, (ctypes.c_ubyte * 8)(0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46)
+)
+IID_IShellItemArray_GUID = _GUID(
+    0xB63EA76D, 0x1F85, 0x456F, (ctypes.c_ubyte * 8)(0xA1, 0x9C, 0x48, 0x15, 0x9E, 0xFA, 0x85, 0x8B)
+)
+BHID_DataObject_GUID = _GUID(
+    0xB8C0BD9F, 0xED24, 0x455C, (ctypes.c_ubyte * 8)(0x83, 0xE6, 0xD5, 0x39, 0x0C, 0x4F, 0xE8, 0xC4)
+)
+
+DROPEFFECT_NONE = 0
+DROPEFFECT_COPY = 1
+DROPEFFECT_MOVE = 2
+DROPEFFECT_LINK = 4
+DRAGDROP_S_DROP_HR = 0x00040100
 
 shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
 shell32.DragAcceptFiles.restype = None
@@ -81,8 +113,56 @@ shell32.DragQueryFileW.argtypes = [wintypes.HANDLE, wintypes.UINT, wintypes.LPWS
 shell32.DragQueryFileW.restype = wintypes.UINT
 shell32.DragFinish.argtypes = [wintypes.HANDLE]
 shell32.DragFinish.restype = None
+shell32.ILCreateFromPathW.argtypes = [wintypes.LPCWSTR]
+shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+shell32.ILFindLastID.argtypes = [ctypes.c_void_p]
+shell32.ILFindLastID.restype = ctypes.c_void_p
+shell32.ILFree.argtypes = [ctypes.c_void_p]
+shell32.ILFree.restype = None
+shell32.SHCreateDataObject.argtypes = [
+    ctypes.c_void_p,
+    wintypes.UINT,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_void_p,
+    ctypes.POINTER(_GUID),
+    ctypes.POINTER(ctypes.c_void_p),
+]
+shell32.SHCreateDataObject.restype = ctypes.c_long
+shell32.SHCreateShellItemArrayFromIDLists.argtypes = [
+    wintypes.UINT,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.POINTER(ctypes.c_void_p),
+]
+shell32.SHCreateShellItemArrayFromIDLists.restype = ctypes.c_long
+shell32.SHDoDragDrop.argtypes = [
+    wintypes.HWND,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+]
+shell32.SHDoDragDrop.restype = ctypes.c_long
+
+ole32.OleInitialize.argtypes = [ctypes.c_void_p]
+ole32.OleInitialize.restype = ctypes.c_long
+
 user32.ReleaseCapture.argtypes = []
 user32.ReleaseCapture.restype = wintypes.BOOL
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostThreadMessageW.restype = wintypes.BOOL
+user32.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
+user32.GetCursorPos.restype = wintypes.BOOL
+user32.WindowFromPoint.argtypes = [_POINT]
+user32.WindowFromPoint.restype = wintypes.HWND
+user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetAncestor.restype = wintypes.HWND
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
+
+kernel32.GetCurrentThreadId.argtypes = []
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
 LRESULT = ctypes.c_ssize_t
 
@@ -360,118 +440,190 @@ def register_drop_target(widget, on_drop_callback: Callable[[List[str]], None]):
         print(f"Failed to register drop target for widget {widget}: {err}", file=sys.stderr)
 
 
-if WIN32_AVAILABLE:
-    class DropSource:
-        _com_interfaces_ = [pythoncom.IID_IDropSource]
-        _public_methods_ = ["QueryContinueDrag", "GiveFeedback"]
-
-        def QueryContinueDrag(self, fEscapePressed, grfKeyState):
-            if fEscapePressed:
-                return win32con.DRAGDROP_S_CANCEL
-            if not (grfKeyState & win32con.MK_LBUTTON):
-                return win32con.DRAGDROP_S_DROP
-            return win32con.S_OK
-
-        def GiveFeedback(self, dwEffect):
-            return win32con.DRAGDROP_S_USEDEFAULTCURSORS
-
-    class FileDataObject:
-        """Complete CF_HDROP COM IDataObject fallback when files span multiple directories."""
-        _com_interfaces_ = [pythoncom.IID_IDataObject]
-        _public_methods_ = [
-            "GetData", "GetDataHere", "QueryGetData", "GetCanonicalFormatEtc",
-            "SetData", "EnumFormatEtc", "DAdvise", "DUnadvise", "EnumDAdvise",
-        ]
-
-        _HDROP_FORMATETC = (
-            win32con.CF_HDROP,
-            None,
-            pythoncom.DVASPECT_CONTENT,
-            -1,
-            pythoncom.TYMED_HGLOBAL,
-        )
-
-        def __init__(self, file_paths: List[str]):
-            self.file_paths = [str(Path(p).resolve()) for p in file_paths]
-
-        def QueryGetData(self, formatetc):
-            cf, _target, _aspect, _index, tymed = formatetc
-            if cf == win32con.CF_HDROP and (tymed & pythoncom.TYMED_HGLOBAL):
-                return win32con.S_OK
-            return win32con.DV_E_FORMATETC
-
-        def GetData(self, formatetc):
-            cf, _target, _aspect, _index, tymed = formatetc
-            if cf == win32con.CF_HDROP and (tymed & pythoncom.TYMED_HGLOBAL):
-                offset = 20  # sizeof(DROPFILES)
-                files_str = "\0".join(self.file_paths) + "\0\0"
-                encoded = files_str.encode("utf-16le")
-                dropfiles_hdr = struct.pack("IIIIi", offset, 0, 0, 0, 1)
-                raw = dropfiles_hdr + encoded
-                return (win32con.CF_HDROP, None, pythoncom.DVASPECT_CONTENT, -1, pythoncom.TYMED_HGLOBAL, raw)
-            raise util.COMException(hresult=win32con.DV_E_FORMATETC)
-
-        def GetDataHere(self, formatetc):
-            raise util.COMException(hresult=win32con.E_NOTIMPL)
-
-        def GetCanonicalFormatEtc(self, formatetc):
-            return formatetc
-
-        def SetData(self, formatetc, medium, fRelease):
-            raise util.COMException(hresult=win32con.E_NOTIMPL)
-
-        def EnumFormatEtc(self, dwDirection):
-            if dwDirection == pythoncom.DATADIR_GET:
-                return util.NewEnum([self._HDROP_FORMATETC], iid=pythoncom.IID_IEnumFORMATETC)
-            raise util.COMException(hresult=win32con.E_NOTIMPL)
-
-        def DAdvise(self, formatetc, advf, sink):
-            raise util.COMException(hresult=win32con.OLE_E_ADVISENOTSUPPORTED)
-
-        def DUnadvise(self, connection):
-            raise util.COMException(hresult=win32con.OLE_E_ADVISENOTSUPPORTED)
-
-        def EnumDAdvise(self):
-            raise util.COMException(hresult=win32con.OLE_E_ADVISENOTSUPPORTED)
-
-
-def _create_native_shell_data_object(resolved_paths: List[Path]):
-    """
-    Creates a genuine Windows Explorer Shell IDataObject (supporting CF_HDROP, FileNameW,
-    Shell IDList Array, and DragImageBits) so Adobe Photoshop, Clip Studio Paint, Aseprite,
-    File Explorer, and other PDF windows accept dropped PNGs seamlessly.
-    """
-    if not WIN32_SHELL_AVAILABLE or not resolved_paths:
-        return None
-    parents = {p.parent for p in resolved_paths}
-    if len(parents) != 1:
-        return None
-    folder_path = str(next(iter(parents)))
+def _com_release(ptr_val: Optional[int]):
+    """Calls IUnknown::Release() on a raw COM interface pointer."""
+    if not ptr_val:
+        return
     try:
-        desktop = win32_shell.SHGetDesktopFolder()
-        _, folder_pidl, _ = desktop.ParseDisplayName(0, None, folder_path)
-        sf = desktop.BindToObject(folder_pidl, None, win32_shell.IID_IShellFolder)
-        child_pidls = [sf.ParseDisplayName(0, None, p.name)[1] for p in resolved_paths]
-        _, data_obj = sf.GetUIObjectOf(0, child_pidls, pythoncom.IID_IDataObject, 0)
-        return data_obj
+        vtable_ptr = ctypes.cast(ptr_val, ctypes.POINTER(ctypes.c_void_p)).contents.value
+        release_addr = ctypes.cast(vtable_ptr, ctypes.POINTER(ctypes.c_void_p))[2]
+        RELEASE_FN = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)
+        RELEASE_FN(release_addr)(ptr_val)
     except Exception:
+        pass
+
+
+def _create_shell_idataobject_ptr(resolved_paths: List[Path]) -> Optional[int]:
+    """
+    Builds a native Windows Explorer Shell IDataObject* for one or more files using 64-bit
+    shell32 APIs (SHCreateDataObject for same-folder files, or SHCreateShellItemArrayFromIDLists
+    across folders), enabling native Windows Explorer drag thumbnails and Desktop / Photoshop drops.
+    """
+    if not resolved_paths:
         return None
+
+    parents = {p.parent for p in resolved_paths}
+    if len(parents) == 1:
+        folder_pidl = shell32.ILCreateFromPathW(str(next(iter(parents))))
+        if not folder_pidl:
+            return None
+        file_pidls: List[int] = []
+        try:
+            child_ptrs = []
+            for p in resolved_paths:
+                fp = shell32.ILCreateFromPathW(str(p))
+                if not fp:
+                    return None
+                file_pidls.append(fp)
+                child_ptrs.append(shell32.ILFindLastID(fp))
+
+            arr = (ctypes.c_void_p * len(child_ptrs))(*child_ptrs)
+            pdo = ctypes.c_void_p()
+            hr = shell32.SHCreateDataObject(
+                folder_pidl,
+                len(child_ptrs),
+                arr,
+                None,
+                ctypes.byref(IID_IDataObject_GUID),
+                ctypes.byref(pdo),
+            )
+            if hr >= 0 and pdo.value:
+                return pdo.value
+        finally:
+            for fp in file_pidls:
+                shell32.ILFree(fp)
+            shell32.ILFree(folder_pidl)
+        return None
+
+    # Multi-folder fallback via IShellItemArray::BindToHandler(BHID_DataObject)
+    full_pidls: List[int] = []
+    psia = ctypes.c_void_p()
+    try:
+        for p in resolved_paths:
+            fp = shell32.ILCreateFromPathW(str(p))
+            if fp:
+                full_pidls.append(fp)
+        if not full_pidls:
+            return None
+        arr = (ctypes.c_void_p * len(full_pidls))(*full_pidls)
+        hr = shell32.SHCreateShellItemArrayFromIDLists(len(full_pidls), arr, ctypes.byref(psia))
+        if hr < 0 or not psia.value:
+            return None
+
+        # IShellItemArray::BindToHandler is vtable index 3
+        vtable_ptr = ctypes.cast(psia.value, ctypes.POINTER(ctypes.c_void_p)).contents.value
+        bind_addr = ctypes.cast(vtable_ptr, ctypes.POINTER(ctypes.c_void_p))[3]
+        BIND_FN = ctypes.WINFUNCTYPE(
+            ctypes.c_long,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(_GUID),
+            ctypes.POINTER(_GUID),
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        pdo = ctypes.c_void_p()
+        hr2 = BIND_FN(bind_addr)(
+            psia.value,
+            None,
+            ctypes.byref(BHID_DataObject_GUID),
+            ctypes.byref(IID_IDataObject_GUID),
+            ctypes.byref(pdo),
+        )
+        if hr2 >= 0 and pdo.value:
+            return pdo.value
+    finally:
+        if psia.value:
+            _com_release(psia.value)
+        for fp in full_pidls:
+            shell32.ILFree(fp)
+    return None
+
+
+def get_top_window_at_cursor() -> Tuple[int, str]:
+    """Returns (root_hwnd, window_title) of the top-level window currently under the mouse cursor."""
+    pt = _POINT()
+    if not user32.GetCursorPos(ctypes.byref(pt)):
+        return 0, ""
+    hwnd = user32.WindowFromPoint(pt)
+    if not hwnd:
+        return 0, ""
+    GA_ROOT = 2
+    root_hwnd = user32.GetAncestor(hwnd, GA_ROOT) or hwnd
+    buf = ctypes.create_unicode_buffer(512)
+    user32.GetWindowTextW(root_hwnd, buf, 512)
+    return int(root_hwnd), buf.value
+
+
+def get_desktop_dir() -> Path:
+    """Resolves the user's true Windows Desktop folder (including OneDrive-redirected Desktops)."""
+    if winreg is not None:
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            ) as k:
+                raw_val, _ = winreg.QueryValueEx(k, "Desktop")
+                if raw_val:
+                    expanded = Path(os.path.expandvars(str(raw_val)))
+                    if expanded.is_dir():
+                        return expanded
+        except Exception:
+            pass
+    for cand in (
+        Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Desktop",
+        Path(os.environ.get("OneDrive", "")) / "Desktop" if os.environ.get("OneDrive") else None,
+        Path.home() / "Desktop",
+    ):
+        if cand is not None and cand.is_dir():
+            return cand
+    return Path.home() / "Desktop"
+
+
+def copy_files_to_desktop(file_paths: Iterable[Union[str, Path]]) -> List[Path]:
+    """
+    Copies one or more files (such as exported lossless 300 DPI PNG pages) directly onto the
+    user's Windows Desktop, automatically avoiding overwriting existing files.
+    """
+    desktop = get_desktop_dir()
+    desktop.mkdir(parents=True, exist_ok=True)
+    copied: List[Path] = []
+    for p_in in file_paths:
+        src = Path(p_in)
+        if not src.is_file():
+            continue
+        dest = desktop / src.name
+        if dest.exists():
+            counter = 2
+            while True:
+                cand = desktop / f"{src.stem} ({counter}){src.suffix}"
+                if not cand.exists():
+                    dest = cand
+                    break
+                counter += 1
+        shutil.copy2(src, dest)
+        copied.append(dest)
+    return copied
 
 
 def is_ole_drag_active() -> bool:
-    """Returns True while a modal Windows OLE DoDragDrop operation is currently running."""
+    """Returns True while a modal Windows Shell SHDoDragDrop operation is currently running."""
     return _OLE_DRAG_ACTIVE
 
 
-def start_file_drag(file_paths: List[Union[str, Path]]) -> bool:
+def start_file_drag(
+    file_paths: List[Union[str, Path]],
+    source_hwnd: Optional[int] = None,
+) -> bool:
     """
-    Initiates a native Windows OLE DoDragDrop operation on the active UI thread.
-    Automatically converts any non-PNG files or renders pages if needed when passed PNG paths,
-    releases Tkinter's mouse capture cleanly, and blocks until drop or Esc cancel.
-    Returns True if files were dropped onto a target.
+    Initiates a native Windows Shell SHDoDragDrop operation on the active UI thread with
+    DROPEFFECT_COPY so dragging a page out onto the Windows Desktop, File Explorer,
+    Adobe Photoshop, Clip Studio Paint, Aseprite, or another PDF window shows a real
+    Windows Explorer drag thumbnail and copies the lossless PNG file cleanly.
+
+    Returns True if the user completed a drop onto a target.
     """
     global _OLE_DRAG_ACTIVE, _OLE_INITIALIZED
-    if not WIN32_AVAILABLE or not file_paths or _OLE_DRAG_ACTIVE:
+    if not file_paths or _OLE_DRAG_ACTIVE:
         return False
 
     resolved = [Path(p).resolve() for p in file_paths if p and Path(p).is_file()]
@@ -479,32 +631,45 @@ def start_file_drag(file_paths: List[Union[str, Path]]) -> bool:
         return False
 
     _OLE_DRAG_ACTIVE = True
+    pdo_ptr: Optional[int] = None
     try:
         if not _OLE_INITIALIZED:
-            pythoncom.OleInitialize()
+            ole32.OleInitialize(None)
             _OLE_INITIALIZED = True
 
-        # Release Tkinter's button grab so Win32 DoDragDrop captures mouse movement & drop cursor
+        pdo_ptr = _create_shell_idataobject_ptr(resolved)
+        if not pdo_ptr:
+            return False
+
+        # Release Tkinter's mouse capture so Windows Shell SHDoDragDrop takes over cursor & drag preview
         try:
             user32.ReleaseCapture()
         except Exception:
             pass
 
-        ds = util.wrap(DropSource(), pythoncom.IID_IDropSource)
-        do = _create_native_shell_data_object(resolved)
-        if do is None:
-            do = util.wrap(FileDataObject([str(p) for p in resolved]), pythoncom.IID_IDataObject)
+        # If the user already released the left mouse button during high-DPI PNG export,
+        # queue WM_LBUTTONUP immediately so SHDoDragDrop finishes without waiting for extra mouse movement.
+        VK_LBUTTON = 0x01
+        WM_LBUTTONUP = 0x0202
+        if not (user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000):
+            tid = kernel32.GetCurrentThreadId()
+            user32.PostThreadMessageW(tid, WM_LBUTTONUP, 0, 0)
 
-        effect = pythoncom.DoDragDrop(
-            do,
-            ds,
-            win32con.DROPEFFECT_COPY | win32con.DROPEFFECT_LINK,
+        dw_effect = wintypes.DWORD(0)
+        hr = shell32.SHDoDragDrop(
+            wintypes.HWND(int(source_hwnd)) if source_hwnd else None,
+            ctypes.c_void_p(pdo_ptr),
+            None,  # NULL -> Windows Shell creates native C++ IDropSource + Explorer drag image!
+            DROPEFFECT_COPY,
+            ctypes.byref(dw_effect),
         )
-        return bool(effect and effect != win32con.DROPEFFECT_NONE)
+        return bool(hr == DRAGDROP_S_DROP_HR and dw_effect.value != DROPEFFECT_NONE)
     except Exception as e:
-        print(f"Error in OLE DoDragDrop: {e}", file=sys.stderr)
+        print(f"Error in Windows Shell SHDoDragDrop: {e}", file=sys.stderr)
         return False
     finally:
+        if pdo_ptr:
+            _com_release(pdo_ptr)
         _OLE_DRAG_ACTIVE = False
 
 
