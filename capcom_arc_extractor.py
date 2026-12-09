@@ -60,6 +60,7 @@ MT_TEX_TYPE_HASH = 0x241F5DEB
 # Supported container & texture extensions for drag-and-drop / file pickers
 SUPPORTED_ARCHIVE_EXTS = {
     ".arc", ".tex", ".mbundle", ".bundle", ".unity3d", ".assets",
+    ".memfs", ".membody", ".rtex", ".rani",
     ".dds", ".ktx", ".tga", ".emb", ".emz", ".pck", ".pak",
     ".pac", ".pie", ".wad", ".dat", ".bin", ".zip", ".7z", ".apk",
 }
@@ -130,6 +131,14 @@ KNOWN_STEAM_GAMES = [
         "display_name": "Super Street Fighter IV: Arcade Edition",
         "steam_app_id": "45760",
         "rel_dir": Path("resource") / "battle",
+    },
+    {
+        "key": "blade_strangers",
+        "engine": "saizensen_memfs",
+        "folder_name": "Blade Strangers",
+        "display_name": "Blade Strangers (Portraits, Art & Sprites)",
+        "steam_app_id": "565170",
+        "rel_dir": Path("fsroot"),
     },
 ]
 
@@ -233,6 +242,8 @@ def detect_game_key_from_path(path: Path) -> str:
         return "ng_ragebound"
     if "SUPER STREET FIGHTER IV" in joined:
         return "ssf4ae"
+    if "BLADE STRANGERS" in joined:
+        return "blade_strangers"
     return ""
 
 
@@ -248,9 +259,11 @@ def is_supported_game_path(path: Path) -> bool:
             return True
         if (p / "ArtBookwithMiniSoundtrack").exists():
             return True
+        if (p / "fsroot").exists() and next((p / "fsroot").rglob("*.memfs"), None) is not None:
+            return True
         if any(p.glob("*_Data")):
             return True
-        for ext in ("*.arc", "*.mbundle", "*.bundle", "*.unity3d", "*.assets", "*.dds", "*.tex", "*.emb", "*.emz", "*.pck", "*.pak"):
+        for ext in ("*.arc", "*.mbundle", "*.memfs", "*.rtex", "*.rani", "*.bundle", "*.unity3d", "*.assets", "*.dds", "*.tex", "*.emb", "*.emz", "*.pck", "*.pak"):
             if next(p.glob(ext), None) is not None:
                 return True
     return False
@@ -413,6 +426,19 @@ def discover_installed_games() -> list[dict]:
                         "display_name": f"{sub.name} (Godot .PCK)",
                         "game_dir": sub,
                         "arc_dir": sub,
+                    })
+                    continue
+
+                # Studio Saizensen (.memfs / .membody)
+                fs_dir = sub / "fsroot"
+                if fs_dir.exists() and next(fs_dir.rglob("*.memfs"), None) is not None:
+                    seen_game_dirs.add(norm)
+                    found.append({
+                        "key": detect_game_key_from_path(sub),
+                        "engine": "saizensen_memfs",
+                        "display_name": f"{sub.name} (Saizensen .MEMFS)",
+                        "game_dir": sub,
+                        "arc_dir": fs_dir,
                     })
         except Exception:
             pass
@@ -1713,6 +1739,434 @@ def scan_embedded_signatures(file_path: Path, max_scan_mb: int = 1024) -> list[d
 
 
 # ==============================================================================
+# STUDIO SAIZENSEN ENGINE (BLADE STRANGERS: .MEMFS/.MEMBODY, .RTEX, .RANI)
+# ==============================================================================
+
+BLADE_STRANGERS_FIGHTER_NAMES = {
+    "cop_sol": "Solange (Code of Princess)",
+    "cop_ali": "Ali (Code of Princess)",
+    "cop_lio": "Liongate (Code of Princess)",
+    "cop_mas": "Master T (Code of Princess)",
+    "nic_quo": "Quote (Cave Story)",
+    "nic_cul": "Curly Brace (Cave Story)",
+    "nic_isa": "Isaac (The Binding of Isaac)",
+    "nic_aba": "Aban Hawkins (1001 Spikes)",
+    "nic_hel": "Helen (Blade Strangers)",
+    "int_gun": "Gunvolt (Azure Striker Gunvolt)",
+    "ycg_sho": "Shovel Knight (Shovel Knight)",
+    "uhr_kws": "Kawase (Umihara Kawase)",
+    "uhr_nok": "Noko (Umihara Kawase)",
+    "uhr_emi": "Emiko (Umihara Kawase)",
+    "uhr_bkw": "Summer Kawase (Umihara Kawase)",
+    "ori_lin": "Lina (Blade Strangers)",
+    "poy_pia": "Piaa (Doki Doki Poyacchio)",
+    "uhr_emi_shake": "Emiko & Shake (Umihara Kawase)",
+}
+
+
+def _saizensen_rz_decompress(raw: bytes) -> bytes:
+    """Decompresses a Studio Saizensen 'RZ' + 4-byte size + zlib stream, or returns raw if uncompressed."""
+    if len(raw) >= 8 and raw[:2] == b"RZ":
+        return zlib.decompress(raw[6:])
+    return raw
+
+
+def parse_saizensen_memfs(mfs_path: Path) -> list[dict]:
+    """
+    Parses a Studio Saizensen RSON .memfs index file paired with its .membody binary archive.
+    Returns a list of dicts: {name, offset, size, membody_path, memfs_path}.
+    """
+    mfs_path = Path(mfs_path)
+    mb_path = mfs_path.with_suffix(".membody")
+    if not mfs_path.is_file() or not mb_path.is_file():
+        return []
+    data = mfs_path.read_bytes()
+    if len(data) < 0x18 or data[:4] != b"RSON":
+        return []
+
+    pos = 0x14
+    offsets_sizes: list[tuple[int, int]] = []
+    while pos + 4 <= len(data):
+        if data[pos : pos + 3] == b"\x00\xc8\x02":
+            pos += 1
+        if data[pos : pos + 2] != b"\xc8\x02":
+            break
+        kind = data[pos + 2]
+        if kind == 0x20 and pos + 11 <= len(data):
+            off, sz = struct.unpack_from("<II", data, pos + 3)
+            pos += 11
+        elif kind == 0x30 and pos + 7 <= len(data):
+            off, sz = struct.unpack_from("<HH", data, pos + 3)
+            pos += 7
+        elif kind == 0x40 and pos + 5 <= len(data):
+            off, sz = struct.unpack_from("<BB", data, pos + 3)
+            pos += 5
+        else:
+            break
+        offsets_sizes.append((off, sz))
+
+    while pos < len(data) and data[pos] == 0x00:
+        pos += 1
+
+    results: list[dict] = []
+    for off, sz in offsets_sizes:
+        if pos >= len(data):
+            break
+        tag = data[pos]
+        pos += 1
+        if tag == 0x88 and pos < len(data):
+            blen = data[pos]
+            pos += 1
+        elif tag == 0x89 and pos + 2 <= len(data):
+            blen = struct.unpack_from("<H", data, pos)[0]
+            pos += 2
+        else:
+            break
+        if pos + blen > len(data):
+            break
+        name = data[pos : pos + blen].decode("utf-16le", errors="replace").rstrip("\x00")
+        pos += blen + 2
+        results.append({
+            "name": name,
+            "offset": off,
+            "size": sz,
+            "membody_path": mb_path,
+            "memfs_path": mfs_path,
+        })
+    return results
+
+
+def decode_rtex_bytes(rtex_data: bytes) -> tuple[Image.Image, dict]:
+    """
+    Decodes a Studio Saizensen RTEX texture (Blade Strangers):
+      • fmt 0x02: RGBA8888
+      • fmt 0x14: RGB888
+      • fmt 0x84002 / 0x2084002: DXT5 / BC3 (DXGI 77)
+      • fmt 0x81014: DXT1 / BC1 (DXGI 71)
+    Handles optional outer or inner 'RZ' zlib compression and crops padded tw x th down to w x h.
+    """
+    raw = _saizensen_rz_decompress(rtex_data)
+    if len(raw) < 0x20 or raw[:4] != b"RTEX":
+        raise ValueError("Not a valid Studio Saizensen RTEX texture")
+
+    _magic, _ver, w, h, tw, th, doff, dsz, fmt, stride = struct.unpack_from("<4sIHHHHIIII", raw, 0)
+    tw = tw or w
+    th = th or h
+    payload = _saizensen_rz_decompress(raw[doff : doff + dsz])
+
+    bpp_ratio = len(payload) / max(1, tw * th)
+    fmt_label = f"RTEX 0x{fmt:X}"
+
+    if fmt == 0x02 or (abs(bpp_ratio - 4.0) < 0.05 and fmt not in (0x84002, 0x2084002, 0x81014)):
+        need = tw * th * 4
+        buf = payload[:need] if len(payload) >= need else payload + b"\x00" * (need - len(payload))
+        im = Image.frombytes("RGBA", (tw, th), buf)
+        fmt_label = "RTEX RGBA8"
+    elif fmt == 0x14 or abs(bpp_ratio - 3.0) < 0.05:
+        need = tw * th * 3
+        buf = payload[:need] if len(payload) >= need else payload + b"\x00" * (need - len(payload))
+        im = Image.frombytes("RGB", (tw, th), buf)
+        fmt_label = "RTEX RGB8"
+    elif fmt in (0x84002, 0x2084002) or abs(bpp_ratio - 1.0) < 0.05:
+        dds = _build_dds_dx10_bytes(tw, th, 77, payload)  # DXGI_FORMAT_BC3_UNORM (DXT5)
+        with Image.open(io.BytesIO(dds)) as dec:
+            im = dec.convert("RGBA")
+        fmt_label = "RTEX BC3/DXT5"
+    elif fmt == 0x81014 or abs(bpp_ratio - 0.5) < 0.05:
+        dds = _build_dds_dx10_bytes(tw, th, 71, payload)  # DXGI_FORMAT_BC1_UNORM (DXT1)
+        with Image.open(io.BytesIO(dds)) as dec:
+            im = dec.convert("RGBA")
+        fmt_label = "RTEX BC1/DXT1"
+    else:
+        raise ValueError(f"Unsupported RTEX format 0x{fmt:X} (bpp={bpp_ratio:.2f}, {tw}x{th})")
+
+    if (w, h) != (tw, th) and 0 < w <= tw and 0 < h <= th:
+        im = im.crop((0, 0, w, h))
+
+    return im, {"width": im.width, "height": im.height, "format": fmt_label}
+
+
+class _SaizensenRaniCache:
+    """Small LRU cache holding decompressed RANI archives in memory for fast sprite frame scrubbing."""
+
+    def __init__(self, max_items: int = 2):
+        self.max_items = max_items
+        self._cache: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
+
+    def get_rani_bytes(self, membody_path: Path, offset: int, size: int) -> bytes:
+        key = (str(membody_path), offset, size)
+        if key in self._cache:
+            self._cache.move_to_end(key)
+            return self._cache[key]
+        with open(membody_path, "rb") as f:
+            f.seek(offset)
+            raw = f.read(size)
+        dec = _saizensen_rz_decompress(raw)
+        self._cache[key] = dec
+        while len(self._cache) > self.max_items:
+            self._cache.popitem(last=False)
+        return dec
+
+
+_SAIZENSEN_RANI_CACHE = _SaizensenRaniCache(max_items=2)
+
+
+def scan_saizensen_rani_entries(
+    membody_path: Path,
+    rani_offset: int,
+    rani_size: int,
+    rani_name: str,
+) -> list[dict]:
+    """Parses a Studio Saizensen RANI animation bank into individual indexed sprite frame entries."""
+    raw = _SAIZENSEN_RANI_CACHE.get_rani_bytes(membody_path, rani_offset, rani_size)
+    if len(raw) < 0x84 or raw[:4] != b"RANI":
+        return []
+    frame_tbl_off = struct.unpack_from("<I", raw, 0x10)[0]
+    pal_off = struct.unpack_from("<I", raw, 0x28)[0]
+    if frame_tbl_off + 4 > len(raw):
+        return []
+    nframes = struct.unpack_from("<I", raw, frame_tbl_off)[0]
+    stem = Path(rani_name).stem
+    entries: list[dict] = []
+    for i in range(nframes):
+        pos = frame_tbl_off + 4 + i * 20
+        if pos + 20 > len(raw):
+            break
+        foff, fsz, ffmt, fw, fh, _fstr, _fpad = struct.unpack_from("<IIIHHHH", raw, pos)
+        if fw == 0 or fh == 0 or fsz == 0 or foff + fsz > len(raw):
+            continue
+        entries.append({
+            "kind": "saizensen_rani_frame",
+            "arc_path": membody_path,
+            "name": f"{stem}_frame_{i + 1:04d}",
+            "internal_path": f"{rani_name}#frame_{i + 1:04d}",
+            "rani_offset": rani_offset,
+            "rani_size": rani_size,
+            "frame_offset": foff,
+            "frame_size": fsz,
+            "frame_fmt": ffmt,
+            "width": fw,
+            "height": fh,
+            "pal_offset": pal_off,
+        })
+    return entries
+
+
+def decode_saizensen_rani_frame(entry: dict) -> tuple[Image.Image, dict]:
+    """Decodes a single Studio Saizensen RANI 8-bit RLE + ARGB256 sprite frame to a cropped RGBA Image."""
+    raw = _SAIZENSEN_RANI_CACHE.get_rani_bytes(
+        Path(entry["arc_path"]), entry["rani_offset"], entry["rani_size"]
+    )
+    foff = entry["frame_offset"]
+    fsz = entry["frame_size"]
+    fw = entry["width"]
+    fh = entry["height"]
+    pal_off = entry["pal_offset"]
+
+    # Read 256-color ARGB palette (offset + 12 skips 12-byte palette header)
+    pal_start = pal_off + 12
+    pal_argb = np.frombuffer(raw[pal_start : pal_start + 1024], dtype=np.uint8).reshape(256, 4)
+    # Convert ARGB -> RGBA
+    pal_rgba = pal_argb[:, [1, 2, 3, 0]].copy()
+    pal_rgba[0, 3] = 0  # Index 0 is always transparent
+
+    # Decode RLE (0x00 + uint16 BE run of zeros; non-zero bytes are literal palette indices)
+    fbytes = raw[foff : foff + fsz]
+    expected = fw * fh
+    out = bytearray()
+    i = 0
+    n = len(fbytes)
+    while i < n and len(out) < expected:
+        b = fbytes[i]
+        i += 1
+        if b == 0 and i + 2 <= n:
+            cnt = (fbytes[i] << 8) | fbytes[i + 1]
+            i += 2
+            out.extend(b"\x00" * cnt)
+        else:
+            out.append(b)
+    if len(out) < expected:
+        out.extend(b"\x00" * (expected - len(out)))
+
+    idx_arr = np.frombuffer(bytes(out[:expected]), dtype=np.uint8).reshape(fh, fw)
+    rgba = pal_rgba[idx_arr]
+    im = Image.fromarray(rgba, mode="RGBA")
+
+    # Trim empty transparent margins so sprites display crisply in preview & Aseprite
+    bbox = im.getbbox()
+    if bbox:
+        im = im.crop(bbox)
+    return im, {"width": im.width, "height": im.height, "format": "RANI 8-bit RLE Sprite"}
+
+
+def _friendly_blade_strangers_fighter(stem: str) -> tuple[str, str]:
+    """Maps a Blade Strangers .rani stem to a readable fighter group title and category."""
+    low = stem.lower()
+    is_sel = low.startswith("sel_")
+    core = low[4:] if is_sel else low
+    fighter = BLADE_STRANGERS_FIGHTER_NAMES.get(core, core.replace("_", " ").title())
+    if is_sel:
+        return (f"Fighter Select Sprites - {fighter}", "Character Select Sprites")
+    return (f"Fighter Sprites - {fighter}", "Battle Sprite Sheets")
+
+
+def build_saizensen_groups(
+    memfs_files: list[Path],
+    loose_rtex_files: list[Path] | None = None,
+    loose_rani_files: list[Path] | None = None,
+    group_by_gallery: bool = True,
+    museum_only: bool = False,
+) -> list[dict]:
+    """
+    Indexes Studio Saizensen .memfs/.membody archives (Blade Strangers) and loose .rtex files
+    into organized Portraits/CGs, UI/Gallery, Stage/SpriteStudio, and lazy Fighter Sprite groups.
+    """
+    grouped: dict[str, dict] = {}
+    rani_groups: list[dict] = []
+
+    for mfs_p in sorted(memfs_files, key=lambda p: folder_to_pdf.natural_sort_key(p.name)):
+        items = parse_saizensen_memfs(mfs_p)
+        if not items:
+            continue
+        mfs_stem = mfs_p.stem.lower()
+        for it in items:
+            internal = it["name"]
+            ext = Path(internal).suffix.lower()
+            parts = [pt for pt in internal.replace("\\", "/").split("/") if pt]
+            sub_dir = parts[0].lower() if len(parts) > 1 else "root"
+
+            if ext == ".rtex":
+                if mfs_stem == "adv":
+                    is_museum = True
+                    if sub_dir == "chara":
+                        gid = "bs_adv_chara"
+                        title = "01 - Story Character Portraits (adv.memfs)"
+                        cat = "Character Portraits"
+                    elif sub_dir == "bg":
+                        gid = "bs_adv_bg"
+                        title = "02 - Story Backgrounds & CGs (adv.memfs)"
+                        cat = "Story Backgrounds"
+                    elif sub_dir == "cutin":
+                        gid = "bs_adv_cutin"
+                        title = "03 - Story Cut-Ins & Special Art (adv.memfs)"
+                        cat = "Cut-Ins & Art"
+                    else:
+                        gid = f"bs_adv_{sub_dir}" if group_by_gallery else "bs_adv_all"
+                        title = f"04 - Story Event Art - {sub_dir} (adv.memfs)" if group_by_gallery else "01 - Story Art & Portraits (adv.memfs)"
+                        cat = "Story Event Art"
+                elif mfs_stem == "ui":
+                    is_museum = sub_dir in ("charaselect", "cutin", "manual", "result", "gallery", "title")
+                    if museum_only and not is_museum:
+                        continue
+                    if group_by_gallery:
+                        gid = f"bs_ui_{sub_dir}"
+                        title = f"UI & Menus - {sub_dir.replace('_', ' ').title()} (ui.memfs)"
+                    else:
+                        gid = "bs_ui_all"
+                        title = "UI, Portraits & Menus (ui.memfs)"
+                    cat = "UI & Character Select"
+                elif mfs_stem == "ssdata":
+                    is_museum = True
+                    gid = f"bs_ss_{sub_dir}" if group_by_gallery else "bs_ss_all"
+                    title = f"Stage & Cutscene Art - {sub_dir.replace('_', ' ').title()} (ssdata.memfs)" if group_by_gallery else "Stage & SpriteStudio Art (ssdata.memfs)"
+                    cat = "Stage & Cutscenes"
+                elif mfs_stem == "transition":
+                    is_museum = True
+                    gid = "bs_transition"
+                    title = "Transition & Cut-In Banners (transition.memfs)"
+                    cat = "Transitions"
+                else:
+                    is_museum = False
+                    if museum_only:
+                        continue
+                    gid = f"bs_{mfs_stem}"
+                    title = f"Textures - {mfs_p.name}"
+                    cat = "Game Textures"
+
+                entry = {
+                    "kind": "saizensen_rtex_membody",
+                    "arc_path": it["membody_path"],
+                    "name": Path(internal).stem,
+                    "internal_path": internal,
+                    "offset": it["offset"],
+                    "size": it["size"],
+                }
+                if gid not in grouped:
+                    grouped[gid] = {
+                        "id": gid,
+                        "title": title,
+                        "safe_name": sanitize_filename(title),
+                        "category": cat,
+                        "is_museum": is_museum,
+                        "arc_files": [mfs_p],
+                        "entries": [],
+                        "total_bytes": 0,
+                    }
+                grouped[gid]["entries"].append(entry)
+                grouped[gid]["total_bytes"] += it["size"]
+
+            elif ext == ".rani":
+                stem = Path(internal).stem
+                title, cat = _friendly_blade_strangers_fighter(stem)
+                rani_groups.append({
+                    "id": f"bs_rani_{stem.lower()}",
+                    "title": title,
+                    "safe_name": sanitize_filename(title),
+                    "category": cat,
+                    "is_museum": True,
+                    "arc_files": [mfs_p],
+                    "entries": [],
+                    "lazy_saizensen_rani": [(it["membody_path"], it["offset"], it["size"], internal)],
+                    "total_bytes": it["size"],
+                })
+
+    if loose_rtex_files:
+        loose_ents = [
+            {
+                "kind": "saizensen_rtex_file",
+                "arc_path": rp,
+                "name": rp.stem,
+                "internal_path": rp.name,
+            }
+            for rp in sorted(loose_rtex_files, key=lambda p: folder_to_pdf.natural_sort_key(p.name))
+        ]
+        grouped["bs_loose_rtex"] = {
+            "id": "bs_loose_rtex",
+            "title": "Effect & Standalone Textures (*.rtex)",
+            "safe_name": "Blade Strangers Effect Textures",
+            "category": "Effect Textures",
+            "is_museum": False,
+            "arc_files": list(loose_rtex_files),
+            "entries": loose_ents,
+            "total_bytes": sum(rp.stat().st_size for rp in loose_rtex_files),
+        }
+
+    if loose_rani_files:
+        for rp in sorted(loose_rani_files, key=lambda p: folder_to_pdf.natural_sort_key(p.name)):
+            try:
+                rsz = rp.stat().st_size
+            except Exception:
+                continue
+            rani_groups.append({
+                "id": f"bs_loose_rani_{rp.stem.lower()}",
+                "title": f"Effect Sprites - {rp.stem.replace('_', ' ').title()}",
+                "safe_name": sanitize_filename(f"Effect Sprites - {rp.stem}"),
+                "category": "Effect Sprite Sheets",
+                "is_museum": False,
+                "arc_files": [rp],
+                "entries": [],
+                "lazy_saizensen_rani": [(rp, 0, rsz, rp.name)],
+                "total_bytes": rsz,
+            })
+
+    result = list(grouped.values()) + rani_groups
+    for g in result:
+        if g["entries"]:
+            g["entries"].sort(key=lambda e: folder_to_pdf.natural_sort_key(e["internal_path"]))
+    return result
+
+
+# ==============================================================================
 # UNIFIED ENTRY IMAGE EXTRACTOR
 # ==============================================================================
 
@@ -1769,6 +2223,18 @@ def extract_arc_entry_to_image(entry: dict) -> tuple[Image.Image, dict]:
         with zipfile.ZipFile(arc_path, "r") as zf:
             raw = zf.read(entry["internal_path"])
         return decode_any_image_bytes(raw, entry["internal_path"])
+
+    if kind == "saizensen_rtex_membody":
+        with open(arc_path, "rb") as f:
+            f.seek(entry["offset"])
+            raw = f.read(entry["size"])
+        return decode_rtex_bytes(raw)
+
+    if kind == "saizensen_rtex_file":
+        return decode_rtex_bytes(arc_path.read_bytes())
+
+    if kind == "saizensen_rani_frame":
+        return decode_saizensen_rani_frame(entry)
 
     if kind == "unity_bundle_tex":
         raw_stream, node_map, nodes = _UNITY_CACHE.get_full_bundle(arc_path)
@@ -1904,7 +2370,7 @@ def build_arc_groups(
 
 
 def _ensure_group_entries_resolved(group: dict) -> list[dict]:
-    """Resolves lazy Unity bundle groups on demand (caching the parsed Texture2D entries)."""
+    """Resolves lazy Unity bundle and Studio Saizensen RANI sprite groups on demand."""
     if group.get("entries"):
         return group["entries"]
     lazy_bundles = group.get("lazy_unity_bundles")
@@ -1914,6 +2380,13 @@ def _ensure_group_entries_resolved(group: dict) -> list[dict]:
             resolved.extend(scan_unity_bundle_entries(bp))
         group["entries"] = resolved
         group["lazy_unity_bundles"] = None
+    lazy_rani = group.get("lazy_saizensen_rani")
+    if lazy_rani:
+        resolved_r: list[dict] = []
+        for mb_p, r_off, r_sz, r_name in lazy_rani:
+            resolved_r.extend(scan_saizensen_rani_entries(mb_p, r_off, r_sz, r_name))
+        group["entries"] = resolved_r
+        group["lazy_saizensen_rani"] = None
     return group.get("entries", [])
 
 
@@ -1968,6 +2441,9 @@ def build_universal_groups(
     unity_assets: list[Path] = []
     emb_files: list[Path] = []
     pck_files: list[Path] = []
+    memfs_files: list[Path] = []
+    rtex_files: list[Path] = []
+    rani_files: list[Path] = []
     zip_files: list[Path] = []
     unknown_bins: list[Path] = []
 
@@ -1985,6 +2461,18 @@ def build_universal_groups(
                 tex_files.append(src)
             elif ext == ".mbundle":
                 mbundle_files.append(src)
+            elif ext == ".memfs":
+                memfs_files.append(src)
+            elif ext == ".membody":
+                cand_mfs = src.with_suffix(".memfs")
+                if cand_mfs.is_file():
+                    memfs_files.append(cand_mfs)
+                else:
+                    unknown_bins.append(src)
+            elif ext == ".rtex":
+                rtex_files.append(src)
+            elif ext == ".rani":
+                rani_files.append(src)
             elif ext in DIRECT_RASTER_EXTS:
                 dds_files.append(src)
             elif ext in (".bundle", ".unity3d"):
@@ -2015,6 +2503,12 @@ def build_universal_groups(
                         arc_files.append(fp)
                     elif ext == ".mbundle":
                         mbundle_files.append(fp)
+                    elif ext == ".memfs":
+                        memfs_files.append(fp)
+                    elif ext == ".rtex":
+                        rtex_files.append(fp)
+                    elif ext == ".rani":
+                        rani_files.append(fp)
                     elif ext == ".dds":
                         dds_files.append(fp)
                     elif ext == ".tex":
@@ -2224,6 +2718,18 @@ def build_universal_groups(
                 "entries": ents,
                 "total_bytes": pp.stat().st_size,
             })
+
+    # 8b. Studio Saizensen (.memfs/.membody + .rtex + .rani — Blade Strangers)
+    if memfs_files or rtex_files or rani_files:
+        all_groups.extend(
+            build_saizensen_groups(
+                memfs_files,
+                loose_rtex_files=rtex_files,
+                loose_rani_files=rani_files,
+                group_by_gallery=group_by_gallery,
+                museum_only=museum_only,
+            )
+        )
 
     # 9. Standard .ZIP / .APK / .JAR
     for zp in zip_files:
@@ -2888,8 +3394,9 @@ class CapcomArcExtractorWindow:
             title="Select Game Archive or Texture File(s)",
             initialdir=initial,
             filetypes=[
-                ("Game Archives & Textures", "*.arc;*.tex;*.mbundle;*.bundle;*.unity3d;*.assets;*.dds;*.ktx;*.tga;*.emb;*.emz;*.pck;*.pak;*.pac;*.pie;*.wad;*.zip"),
+                ("Game Archives & Textures", "*.arc;*.tex;*.mbundle;*.memfs;*.membody;*.rtex;*.rani;*.bundle;*.unity3d;*.assets;*.dds;*.ktx;*.tga;*.emb;*.emz;*.pck;*.pak;*.pac;*.pie;*.wad;*.zip"),
                 ("Capcom .ARC / .TEX", "*.arc;*.tex"),
+                ("Blade Strangers (.MEMFS / .RTEX)", "*.memfs;*.membody;*.rtex;*.rani"),
                 ("Digital Eclipse .MBUNDLE", "*.mbundle"),
                 ("Unity .BUNDLE / .ASSETS", "*.bundle;*.unity3d;*.assets"),
                 ("DirectX .DDS / KTX / TGA", "*.dds;*.ktx;*.tga"),
@@ -2976,7 +3483,7 @@ class CapcomArcExtractorWindow:
         lazy_cnt = 0
         for g in groups:
             cnt = len(g["entries"])
-            lazy_b = g.get("lazy_unity_bundles")
+            lazy_b = g.get("lazy_unity_bundles") or g.get("lazy_saizensen_rani")
             if cnt == 0 and lazy_b:
                 lazy_cnt += len(lazy_b)
                 img_disp = f"{len(lazy_b)} bundle(s)"

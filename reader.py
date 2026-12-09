@@ -15,7 +15,9 @@ Features:
 
 import contextlib
 import io
+import os
 import re
+import subprocess
 import sys
 import zipfile
 import tempfile
@@ -51,9 +53,10 @@ except ImportError:
     get_active_book_editors = None
 
 try:
-    from folder_to_pdf import extract_archive_images
+    from folder_to_pdf import extract_archive_images, find_archive_tool
 except ImportError:
     extract_archive_images = None
+    find_archive_tool = None
 
 
 SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".jp2", ".gif"}
@@ -102,6 +105,9 @@ class _ComicReaderBase:
         self.pdf_doc: Optional["pdfium.PdfDocument"] = None  # In-memory archive PDFs only
         self._disk_pdf_path: Optional[Path] = None
         self._disk_pdf_sig: Optional[Tuple[int, int]] = None
+        self._archive_pdf_list: List[str] = []
+        self._archive_pdf_index: int = 0
+        self._archive_pdf_kind: str = ""  # "zip" or "7z"
         self.image_entries: List[Union[Path, bytes, Image.Image]] = []
         self.total_pages = 0
         self.page_labels: List[str] = []
@@ -189,6 +195,16 @@ class _ComicReaderBase:
             fg=self.text_color,
         )
         self.lbl_title.pack(side=tk.LEFT, padx=8)
+
+        # Multi-PDF archive switcher (shown automatically when a .zip or .7z contains 2+ PDFs)
+        self.archive_pdf_var = tk.StringVar(value="")
+        self.cmb_archive_pdf = ttk.Combobox(
+            left_box,
+            textvariable=self.archive_pdf_var,
+            state="readonly",
+            width=26,
+        )
+        self.cmb_archive_pdf.bind("<<ComboboxSelected>>", self._on_archive_pdf_selected)
 
         # Center controls: Page Navigation
         center_box = tk.Frame(self.top_bar, bg=self.bar_bg)
@@ -572,11 +588,166 @@ class _ComicReaderBase:
             self._upscale_bypass.clear()
             self._load_book()
 
+    @staticmethod
+    def _natural_sort_key(text: str):
+        return [int(c) if c.isdigit() else c.lower() for c in re.split(r'(\d+)', text)]
+
+    @staticmethod
+    def _is_valid_archive_member(name: str, exts: set) -> bool:
+        if not name or name.endswith(("/", "\\")):
+            return False
+        norm = name.replace("\\", "/")
+        parts = [pt for pt in norm.split("/") if pt]
+        if any(pt == "__MACOSX" or pt.startswith("._") for pt in parts):
+            return False
+        return Path(norm).suffix.lower() in exts
+
+    def _populate_pdf_doc_state(self, raw_pdf_bytes: bytes, title_text: str):
+        """Loads raw PDF bytes into pypdfium2 and pre-caches page dimensions for fast spread layout."""
+        self._release_pdf_handles()
+        self.pdf_doc = pdfium.PdfDocument(raw_pdf_bytes)
+        self.total_pages = len(self.pdf_doc)
+        self._page_dims_cache.clear()
+        for i in range(self.total_pages):
+            try:
+                pw, ph = self.pdf_doc.get_page_size(i)
+                self._page_dims_cache[i] = (int(pw * 2), int(ph * 2))
+            except Exception:
+                pass
+        self.page_labels = [f"Page {i + 1}" for i in range(self.total_pages)]
+        self.lbl_title.config(text=title_text)
+
+    @staticmethod
+    def _list_7z_members(archive_path: Path) -> Tuple[List[str], bool]:
+        """
+        Lists all member paths inside a .7z/.cb7 archive.
+        Returns (names, used_cli_fallback).
+        """
+        try:
+            import py7zr
+            with py7zr.SevenZipFile(archive_path, mode="r") as sz:
+                return list(sz.getnames()), False
+        except Exception:
+            pass
+
+        tool_info = find_archive_tool() if find_archive_tool else None
+        if not tool_info or tool_info[0] != "7z":
+            raise RuntimeError("Could not read 7z archive via py7zr and 7-Zip CLI is not installed.")
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        proc = subprocess.run(
+            [tool_info[1], "l", "-slt", "-ba", str(archive_path)],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            creationflags=creationflags,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "7z list failed.")
+        names: List[str] = []
+        for line in proc.stdout.splitlines():
+            if line.startswith("Path = "):
+                val = line[len("Path = "):].strip()
+                if val:
+                    names.append(val)
+        return names, True
+
+    @staticmethod
+    def _extract_7z_member_bytes(archive_path: Path, member_name: str, prefer_cli: bool = False) -> bytes:
+        """Extracts a single member from a .7z/.cb7 archive into memory (py7zr with 7z CLI fallback)."""
+        if not prefer_cli:
+            try:
+                import py7zr
+                with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+                    with py7zr.SevenZipFile(archive_path, mode="r") as sz:
+                        sz.extract(path=td, targets=[member_name])
+                    target_file = Path(td) / member_name
+                    if target_file.is_file():
+                        return target_file.read_bytes()
+            except Exception:
+                pass
+
+        tool_info = find_archive_tool() if find_archive_tool else None
+        if not tool_info or tool_info[0] != "7z":
+            raise RuntimeError(f"Failed to extract '{member_name}' from 7z archive.")
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            proc = subprocess.run(
+                [tool_info[1], "x", "-y", f"-o{td}", str(archive_path), member_name],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                creationflags=creationflags,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "7z extract failed.")
+            cand = Path(td) / member_name
+            if cand.is_file():
+                return cand.read_bytes()
+            # Fallback: find matching extracted file by basename
+            matches = [p for p in Path(td).rglob("*") if p.is_file() and p.name.lower() == Path(member_name).name.lower()]
+            if matches:
+                return matches[0].read_bytes()
+            raise FileNotFoundError(f"Extracted member '{member_name}' not found.")
+
+    def _update_archive_pdf_switcher(self):
+        """Shows or hides the multi-PDF switcher combobox in the Reader top bar."""
+        if not hasattr(self, "cmb_archive_pdf"):
+            return
+        if len(self._archive_pdf_list) > 1:
+            total_pdfs = len(self._archive_pdf_list)
+            labels = [
+                f"📄 {i + 1}/{total_pdfs}: {Path(n).name}"
+                for i, n in enumerate(self._archive_pdf_list)
+            ]
+            self.cmb_archive_pdf["values"] = labels
+            idx = max(0, min(self._archive_pdf_index, total_pdfs - 1))
+            self.archive_pdf_var.set(labels[idx])
+            if not self.cmb_archive_pdf.winfo_ismapped():
+                self.cmb_archive_pdf.pack(side=tk.LEFT, padx=(4, 6))
+        else:
+            if self.cmb_archive_pdf.winfo_ismapped():
+                self.cmb_archive_pdf.pack_forget()
+
+    def _on_archive_pdf_selected(self, _event=None):
+        """Switches to another embedded PDF inside the currently open .zip or .7z archive."""
+        if not self._archive_pdf_list or not pdfium:
+            return
+        idx = self.cmb_archive_pdf.current()
+        if idx < 0 or idx >= len(self._archive_pdf_list) or idx == self._archive_pdf_index:
+            return
+        member_name = self._archive_pdf_list[idx]
+        try:
+            if self._archive_pdf_kind == "zip":
+                with zipfile.ZipFile(self.book_source, "r") as zf:
+                    raw_pdf_bytes = zf.read(member_name)
+            elif self._archive_pdf_kind == "7z":
+                raw_pdf_bytes = self._extract_7z_member_bytes(self.book_source, member_name)
+            else:
+                return
+            self._archive_pdf_index = idx
+            self.current_page = 0
+            self._raw_page_cache.clear()
+            self._upscaled_cache.clear()
+            self._upscale_bypass.clear()
+            self._spread_groups_cache = None
+            self._composed_key = None
+            title = f"{self.book_source.stem[:20]} [{Path(member_name).stem[:14]}]"
+            self._populate_pdf_doc_state(raw_pdf_bytes, title)
+            self.lbl_page_total.config(text=f"/ {self.total_pages}")
+            self.render_current_view()
+            if self.show_sidebar:
+                self._populate_sidebar_thumbnails()
+        except Exception as err:
+            messagebox.showerror("Error Switching Embedded PDF", str(err))
+
     def _load_book(self):
-        """Loads pages from PDF, Folder, or Comic/Archive file (CBZ, ZIP, 7Z, CBR, RAR)."""
+        """Loads pages from PDF, Folder, or Comic/Archive file (CBZ, ZIP, 7Z, CB7, CBR, RAR)."""
         self._release_pdf_handles()
         self._disk_pdf_path = None
         self._disk_pdf_sig = None
+        self._archive_pdf_list = []
+        self._archive_pdf_index = 0
+        self._archive_pdf_kind = ""
         self.image_entries.clear()
         self.page_labels.clear()
         self.total_pages = 0
@@ -584,6 +755,7 @@ class _ComicReaderBase:
         self._page_dims_cache.clear()
         self._spread_groups_cache = None
         self._composed_key = None
+        self._update_archive_pdf_switcher()
         ext = self.book_source.suffix.lower()
 
         if self.book_source.is_file() and ext == ".pdf":
@@ -611,20 +783,23 @@ class _ComicReaderBase:
         elif self.book_source.is_file() and ext in (".cbz", ".zip"):
             try:
                 with zipfile.ZipFile(self.book_source, "r") as zf:
+                    all_names = zf.namelist()
                     pdf_names = sorted(
-                        [n for n in zf.namelist() if Path(n).suffix.lower() == ".pdf" and not Path(n).name.startswith("._")],
-                        key=lambda x: [int(c) if c.isdigit() else c.lower() for c in re.split(r'(\d+)', x)]
+                        [n for n in all_names if self._is_valid_archive_member(n, {".pdf"})],
+                        key=self._natural_sort_key,
                     )
                     if pdf_names and pdfium:
+                        self._archive_pdf_list = pdf_names
+                        self._archive_pdf_index = 0
+                        self._archive_pdf_kind = "zip"
                         raw_pdf_bytes = zf.read(pdf_names[0])
-                        self.pdf_doc = pdfium.PdfDocument(raw_pdf_bytes)
-                        self.total_pages = len(self.pdf_doc)
-                        self.page_labels = [f"Page {i + 1}" for i in range(self.total_pages)]
-                        self.lbl_title.config(text=f"{self.book_source.stem[:20]} [{Path(pdf_names[0]).stem[:12]}]")
+                        title = f"{self.book_source.stem[:20]} [{Path(pdf_names[0]).stem[:14]}]"
+                        self._populate_pdf_doc_state(raw_pdf_bytes, title)
+                        self._update_archive_pdf_switcher()
                     else:
                         namelist = sorted(
-                            [n for n in zf.namelist() if Path(n).suffix.lower() in SUPPORTED_IMAGE_EXTS and not Path(n).name.startswith("._")],
-                            key=lambda x: [int(c) if c.isdigit() else c.lower() for c in re.split(r'(\d+)', x)]
+                            [n for n in all_names if self._is_valid_archive_member(n, SUPPORTED_IMAGE_EXTS)],
+                            key=self._natural_sort_key,
                         )
                         for name in namelist:
                             self.image_entries.append(zf.read(name))
@@ -637,33 +812,48 @@ class _ComicReaderBase:
 
         elif self.book_source.is_file() and ext in (".7z", ".cb7"):
             try:
-                import py7zr
-                with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
-                    with py7zr.SevenZipFile(self.book_source, mode="r") as sz:
-                        all_names = sz.getnames()
-                        pdf_names = sorted(
-                            [n for n in all_names if Path(n).suffix.lower() == ".pdf" and not Path(n).name.startswith("._")],
-                            key=lambda x: [int(c) if c.isdigit() else c.lower() for c in re.split(r'(\d+)', x)]
-                        )
-                        img_names = sorted(
-                            [n for n in all_names if Path(n).suffix.lower() in SUPPORTED_IMAGE_EXTS and not Path(n).name.startswith("._")],
-                            key=lambda x: [int(c) if c.isdigit() else c.lower() for c in re.split(r'(\d+)', x)]
-                        )
-                        if pdf_names and pdfium:
-                            sz.extract(path=td, targets=[pdf_names[0]])
-                            raw_pdf_bytes = (Path(td) / pdf_names[0]).read_bytes()
-                            self.pdf_doc = pdfium.PdfDocument(raw_pdf_bytes)
-                            self.total_pages = len(self.pdf_doc)
-                            self.page_labels = [f"Page {i + 1}" for i in range(self.total_pages)]
-                            self.lbl_title.config(text=f"{self.book_source.stem[:20]} [{Path(pdf_names[0]).stem[:12]}]")
-                        elif img_names:
-                            sz.extract(path=td, targets=img_names)
-                            for name in img_names:
-                                img_path = Path(td) / name
-                                if img_path.is_file():
-                                    self.image_entries.append(img_path.read_bytes())
-                                    self.page_labels.append(img_path.name)
-                            self.total_pages = len(self.image_entries)
+                all_names, used_cli = self._list_7z_members(self.book_source)
+                pdf_names = sorted(
+                    [n for n in all_names if self._is_valid_archive_member(n, {".pdf"})],
+                    key=self._natural_sort_key,
+                )
+                img_names = sorted(
+                    [n for n in all_names if self._is_valid_archive_member(n, SUPPORTED_IMAGE_EXTS)],
+                    key=self._natural_sort_key,
+                )
+                if pdf_names and pdfium:
+                    self._archive_pdf_list = pdf_names
+                    self._archive_pdf_index = 0
+                    self._archive_pdf_kind = "7z"
+                    raw_pdf_bytes = self._extract_7z_member_bytes(
+                        self.book_source, pdf_names[0], prefer_cli=used_cli
+                    )
+                    title = f"{self.book_source.stem[:20]} [{Path(pdf_names[0]).stem[:14]}]"
+                    self._populate_pdf_doc_state(raw_pdf_bytes, title)
+                    self._update_archive_pdf_switcher()
+                elif img_names:
+                    if not used_cli:
+                        try:
+                            import py7zr
+                            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+                                with py7zr.SevenZipFile(self.book_source, mode="r") as sz:
+                                    sz.extract(path=td, targets=img_names)
+                                for name in img_names:
+                                    img_path = Path(td) / name
+                                    if img_path.is_file():
+                                        self.image_entries.append(img_path.read_bytes())
+                                        self.page_labels.append(img_path.name)
+                                self.total_pages = len(self.image_entries)
+                        except Exception:
+                            used_cli = True
+                    if used_cli and self.total_pages == 0 and extract_archive_images:
+                        self._temp_cleanup_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+                        td_path = Path(self._temp_cleanup_dir.name)
+                        extracted = extract_archive_images(self.book_source, td_path)
+                        for p in extracted:
+                            self.image_entries.append(p)
+                            self.page_labels.append(p.name)
+                        self.total_pages = len(self.image_entries)
             except Exception as err:
                 messagebox.showerror("Error Opening 7z Archive", str(err))
                 self.destroy()

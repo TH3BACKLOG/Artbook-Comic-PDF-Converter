@@ -118,7 +118,7 @@
   - `✨ Smooth Upscale` A/B toggle button (`U` key) supporting both single pages and double-page spreads.
   - Right-click preset menu on the upscale button (`2x Smooth`, `2x Crisp`, `4x Ultra`, `Auto-Upscale`) and background next-page pre-upscaling.
 - **External App & Cross-PDF PNG Export**: `🎨 Photoshop (PNG)` and `👾 Aseprite` buttons, canvas right-click context menu (`Open in Photoshop (PNG)`, `Open in Clip Studio Paint (PNG)`, `Add Current Page to '<Open PDF>'`), and native Windows Shell OLE lossless 300 DPI `.png` drag-out from both the main page canvas and thumbnail sidebar directly into Photoshop, Clip Studio Paint, Aseprite, or another open PDF.
-- Transparent in-memory archive reading: Reads `.pdf` and images directly from inside `.zip`, `.cbz`, `.7z`, and `.cb7` archives without permanent disk decompression.
+- **Transparent In-Memory Archive Reading (Single & Multi-PDF `.zip`/`.7z`)**: Reads single or multiple `.pdf` documents and images directly from inside `.zip`, `.cbz`, `.7z`, and `.cb7` archives without permanent disk decompression (`py7zr` with automatic `7z.exe` CLI fallback, `__MACOSX` filtering, pre-cached page dimensions, and an automatic top-bar PDF switcher dropdown when an archive contains 2+ PDFs).
 
 ### `register_windows_reader.bat` & `unregister_windows_reader.bat`
 - Windows context menu and "Open With" registration without requiring administrator privileges (`HKCU`).
@@ -147,6 +147,7 @@
   - **Digital Eclipse (`.mbundle` / custom `bplist00`)**: Streaming offset-table parser supporting both Apple 32-byte and Digital Eclipse 26-byte `bplist00` trailers without loading multi-GB bundles into RAM; links `Timeline.plist`, `Gallery.plist`, and `Localization-en.strings` (*Street Fighter 30th Anniversary Collection* — 1,596 Museum, Pitch, Making-Of, Portrait & Sprite Viewer scans).
   - **DirectX `.dds` / `.ktx` / `.tga` & Hybrid DLC Artbooks**: Decodes legacy and `DX10` `BC1`–`BC7` textures (*SHINOBI: Art of Vengeance* `7016×2480` Digital Artbook spreads).
   - **Unity Engine (`.bundle` / `.unity3d` `UnityFS` v6–v8 LZ4/LZMA & `.assets` + `.resS`)**: Fast `<0.25s` header discovery + LRU-cached `SerializedFile` `Texture2D` decoding (`RGBA32`, `RGB24`, `ARGB32`, `BGRA32`, `RGB565`, `RGBA4444`, `RGBAHalf`, `DXT1`/`BC1`, `DXT5`/`BC3`, `BC4`, `BC5`, `BC7`) with automatic bottom-up row flip (*NINJA GAIDEN: Ragebound*, *SHINOBI: Art of Vengeance*, etc.).
+  - **Studio Saizensen (`.memfs` / `.membody`, `.rtex`, `.rani`)**: Pure-Python `RSON` `.memfs` index parser, `RZ` zlib stream + `RTEX` texture decoder (`RGBA8`, `RGB8`, `BC1/DXT1`, `BC3/DXT5`), and lazy LRU-cached `RANI` 8-bit RLE + ARGB256 fighter/effect sprite sheet decoder (*Blade Strangers* — Story Portraits, Backgrounds, Cut-Ins, UI, Stage Art, and 11,300+ Fighter & Effect Sprite frames).
   - **Dimps `#EMB` / `#EMZ`, Godot `.pck` (`GDPC`), `.zip`/`.apk`, and Universal Signature Carver** (`PNG`, `DDS`, `WEBP` carving on unknown `.pak`/`.pac`/`.pie`/`.wad`/`.bin` containers).
 - Integrated into `gui.py` via the top-bar `🕹️ Game Gallery & Asset Ripper` button and main-window drag-and-drop, with live artwork preview, Aseprite/Sprite Studio handoff, and 1-click export to lossless PNG folders and/or 300 DPI Artbook PDFs.
 

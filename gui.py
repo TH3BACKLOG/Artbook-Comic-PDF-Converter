@@ -3474,16 +3474,20 @@ class PDFConverterApp:
                 return
 
         added_pdfs = []
+        dropped_archives = []
         dropped_arcs = []
         ripper_exts = {
             ".arc", ".tex", ".mbundle", ".bundle", ".unity3d", ".assets",
+            ".memfs", ".membody", ".rtex", ".rani",
             ".dds", ".ktx", ".emb", ".emz", ".pck", ".pak", ".pac", ".pie", ".wad",
         }
+        book_archive_exts = {".zip", ".7z", ".cbz", ".cb7", ".cbr", ".rar"}
         for p_str in file_paths:
             p = Path(p_str)
-            if p.is_file() and p.suffix.lower() in ripper_exts:
+            ext_low = p.suffix.lower() if p.is_file() else ""
+            if p.is_file() and ext_low in ripper_exts:
                 dropped_arcs.append(p)
-            elif p.is_file() and p.suffix.lower() == ".pdf":
+            elif p.is_file() and ext_low == ".pdf":
                 if not any(item["iid"] == str(p) for item in self.pdf_items_data):
                     self.pdf_items_data.append({
                         "iid": str(p),
@@ -3492,7 +3496,18 @@ class PDFConverterApp:
                         "pages": translator.get_pdf_page_count(p),
                         "status": "Ready",
                     })
-                    added_pdfs.append(p)
+                added_pdfs.append(p)
+            elif p.is_file() and ext_low in book_archive_exts:
+                if not any(item["iid"] == str(p) for item in self.folder_items_data):
+                    self.folder_items_data.append({
+                        "iid": str(p),
+                        "name": p.name,
+                        "dir": p.parent.name,
+                        "content": f"{p.suffix.upper()[1:]} Archive",
+                        "status": "Ready",
+                        "is_archive": True,
+                    })
+                dropped_archives.append(p)
             elif p.is_dir():
                 if capcom_arc_extractor.is_supported_game_path(p):
                     self.open_capcom_extractor(initial_paths=[p])
@@ -3507,6 +3522,11 @@ class PDFConverterApp:
         if dropped_arcs:
             self.open_capcom_extractor(initial_paths=dropped_arcs)
             self.log(f"🕹️ Opened {len(dropped_arcs)} game archive/texture file(s) in Game Gallery Ripper tab.")
+
+        if dropped_archives:
+            self._apply_folder_filter()
+            self._refresh_book_selector_combos()
+            self.load_book_in_reader_tab(dropped_archives[0], switch_tab=True)
 
         if added_pdfs:
             self._apply_pdf_filter()
