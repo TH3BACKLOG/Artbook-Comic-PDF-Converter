@@ -60,7 +60,7 @@ MT_TEX_TYPE_HASH = 0x241F5DEB
 # Supported container & texture extensions for drag-and-drop / file pickers
 SUPPORTED_ARCHIVE_EXTS = {
     ".arc", ".tex", ".mbundle", ".bundle", ".unity3d", ".assets",
-    ".memfs", ".membody", ".rtex", ".rani",
+    ".memfs", ".membody", ".rtex", ".rani", ".rscn",
     ".dds", ".ktx", ".tga", ".emb", ".emz", ".pck", ".pak",
     ".pac", ".pie", ".wad", ".dat", ".bin", ".zip", ".7z", ".apk",
 }
@@ -263,7 +263,7 @@ def is_supported_game_path(path: Path) -> bool:
             return True
         if any(p.glob("*_Data")):
             return True
-        for ext in ("*.arc", "*.mbundle", "*.memfs", "*.rtex", "*.rani", "*.bundle", "*.unity3d", "*.assets", "*.dds", "*.tex", "*.emb", "*.emz", "*.pck", "*.pak"):
+        for ext in ("*.arc", "*.mbundle", "*.memfs", "*.rtex", "*.rani", "*.rscn", "*.bundle", "*.unity3d", "*.assets", "*.dds", "*.tex", "*.emb", "*.emz", "*.pck", "*.pak"):
             if next(p.glob(ext), None) is not None:
                 return True
     return False
@@ -1867,6 +1867,15 @@ def decode_rtex_bytes(rtex_data: bytes) -> tuple[Image.Image, dict]:
         buf = payload[:need] if len(payload) >= need else payload + b"\x00" * (need - len(payload))
         im = Image.frombytes("RGB", (tw, th), buf)
         fmt_label = "RTEX RGB8"
+    elif (fmt & 0xFFFF) == 0x1E or abs(bpp_ratio - 2.0) < 0.05:
+        need = tw * th * 2
+        buf = payload[:need] if len(payload) >= need else payload + b"\x00" * (need - len(payload))
+        u16 = np.frombuffer(buf, dtype="<u2").reshape(th, tw)
+        r = (((u16 >> 11) & 0x1F) * 255 // 31).astype(np.uint8)
+        g = (((u16 >> 5) & 0x3F) * 255 // 63).astype(np.uint8)
+        b = ((u16 & 0x1F) * 255 // 31).astype(np.uint8)
+        im = Image.fromarray(np.stack([r, g, b], axis=-1), mode="RGB")
+        fmt_label = "RTEX RGB565"
     elif fmt in (0x84002, 0x2084002) or abs(bpp_ratio - 1.0) < 0.05:
         dds = _build_dds_dx10_bytes(tw, th, 77, payload)  # DXGI_FORMAT_BC3_UNORM (DXT5)
         with Image.open(io.BytesIO(dds)) as dec:
@@ -2010,10 +2019,54 @@ def _friendly_blade_strangers_fighter(stem: str) -> tuple[str, str]:
     return (f"Fighter Sprites - {fighter}", "Battle Sprite Sheets")
 
 
+def scan_saizensen_rscn_entries(rscn_path: Path) -> list[dict]:
+    """Scans a Studio Saizensen 3D stage scene (.rscn) for embedded RTEX textures."""
+    try:
+        data = rscn_path.read_bytes()
+    except Exception:
+        return []
+    entries: list[dict] = []
+    idx = 0
+    tex_num = 0
+    n = len(data)
+    while True:
+        i = data.find(b"RTEX", idx)
+        if i < 0:
+            break
+        if i + 0x20 <= n:
+            _m, _ver, w, h, tw, th, doff, dsz, _fmt, _stride = struct.unpack_from("<4sIHHHHIIII", data, i)
+            if 0 < w <= 8192 and 0 < h <= 8192 and 0x20 <= doff <= 4096 and 0 < dsz <= n - i - doff:
+                tex_num += 1
+                tname = f"{rscn_path.stem}_tex_{tex_num:02d}_{w}x{h}"
+                entries.append({
+                    "kind": "saizensen_rtex_membody",
+                    "arc_path": rscn_path,
+                    "name": tname,
+                    "internal_path": f"{rscn_path.name}/{tname}.rtex",
+                    "offset": i,
+                    "size": doff + dsz,
+                })
+                idx = i + doff + dsz
+                continue
+        idx = i + 4
+    return entries
+
+
+def _friendly_blade_strangers_stage(stem: str) -> tuple[str, str]:
+    """Maps a Blade Strangers .rscn stage filename stem to a readable title and category."""
+    low = stem.lower()
+    if low == "m0000":
+        return ("00 - Training Stage (Hex Grid) [m0000.rscn]", "3D Stage Textures")
+    if low == "m0001":
+        return ("00 - Space / Void Stage [m0001.rscn]", "3D Stage Textures")
+    return (f"Stage Textures - {stem} ({stem}.rscn)", "3D Stage Textures")
+
+
 def build_saizensen_groups(
     memfs_files: list[Path],
     loose_rtex_files: list[Path] | None = None,
     loose_rani_files: list[Path] | None = None,
+    loose_rscn_files: list[Path] | None = None,
     group_by_gallery: bool = True,
     museum_only: bool = False,
 ) -> list[dict]:
@@ -2159,7 +2212,49 @@ def build_saizensen_groups(
                 "total_bytes": rsz,
             })
 
-    result = list(grouped.values()) + rani_groups
+    stage_groups: list[dict] = []
+    effect_rscn_files: list[Path] = []
+    if loose_rscn_files:
+        for sp in sorted(loose_rscn_files, key=lambda p: folder_to_pdf.natural_sort_key(p.name)):
+            try:
+                ssz = sp.stat().st_size
+            except Exception:
+                continue
+            parent_low = sp.parent.name.lower()
+            if parent_low == "effect" or "effect" in [pt.lower() for pt in sp.parts[-3:-1]]:
+                effect_rscn_files.append(sp)
+                continue
+            stitle, scat = _friendly_blade_strangers_stage(sp.stem)
+            eager_stage = ssz <= 1024 * 1024  # Eagerly scan small stages (e.g. Training Stage m0000.rscn)
+            ents = scan_saizensen_rscn_entries(sp) if eager_stage else []
+            if eager_stage and not ents:
+                continue
+            stage_groups.append({
+                "id": f"bs_rscn_{sp.stem.lower()}",
+                "title": stitle,
+                "safe_name": sanitize_filename(stitle),
+                "category": scat,
+                "is_museum": True,
+                "arc_files": [sp],
+                "entries": ents,
+                "lazy_saizensen_rscn": None if eager_stage else [sp],
+                "total_bytes": ssz,
+            })
+
+    if effect_rscn_files and not museum_only:
+        stage_groups.append({
+            "id": "bs_rscn_effects",
+            "title": f"Effect Scene Textures ({len(effect_rscn_files)} *.rscn files)",
+            "safe_name": "Blade Strangers Effect Scene Textures",
+            "category": "Effect Textures",
+            "is_museum": False,
+            "arc_files": list(effect_rscn_files),
+            "entries": [],
+            "lazy_saizensen_rscn": list(effect_rscn_files),
+            "total_bytes": sum(p.stat().st_size for p in effect_rscn_files if p.exists()),
+        })
+
+    result = stage_groups + list(grouped.values()) + rani_groups
     for g in result:
         if g["entries"]:
             g["entries"].sort(key=lambda e: folder_to_pdf.natural_sort_key(e["internal_path"]))
@@ -2387,6 +2482,13 @@ def _ensure_group_entries_resolved(group: dict) -> list[dict]:
             resolved_r.extend(scan_saizensen_rani_entries(mb_p, r_off, r_sz, r_name))
         group["entries"] = resolved_r
         group["lazy_saizensen_rani"] = None
+    lazy_rscn = group.get("lazy_saizensen_rscn")
+    if lazy_rscn:
+        resolved_s: list[dict] = []
+        for sp in lazy_rscn:
+            resolved_s.extend(scan_saizensen_rscn_entries(sp))
+        group["entries"] = resolved_s
+        group["lazy_saizensen_rscn"] = None
     return group.get("entries", [])
 
 
@@ -2444,6 +2546,7 @@ def build_universal_groups(
     memfs_files: list[Path] = []
     rtex_files: list[Path] = []
     rani_files: list[Path] = []
+    rscn_files: list[Path] = []
     zip_files: list[Path] = []
     unknown_bins: list[Path] = []
 
@@ -2473,6 +2576,8 @@ def build_universal_groups(
                 rtex_files.append(src)
             elif ext == ".rani":
                 rani_files.append(src)
+            elif ext == ".rscn":
+                rscn_files.append(src)
             elif ext in DIRECT_RASTER_EXTS:
                 dds_files.append(src)
             elif ext in (".bundle", ".unity3d"):
@@ -2509,6 +2614,8 @@ def build_universal_groups(
                         rtex_files.append(fp)
                     elif ext == ".rani":
                         rani_files.append(fp)
+                    elif ext == ".rscn":
+                        rscn_files.append(fp)
                     elif ext == ".dds":
                         dds_files.append(fp)
                     elif ext == ".tex":
@@ -2719,13 +2826,14 @@ def build_universal_groups(
                 "total_bytes": pp.stat().st_size,
             })
 
-    # 8b. Studio Saizensen (.memfs/.membody + .rtex + .rani — Blade Strangers)
-    if memfs_files or rtex_files or rani_files:
+    # 8b. Studio Saizensen (.memfs/.membody + .rtex + .rani + .rscn — Blade Strangers)
+    if memfs_files or rtex_files or rani_files or rscn_files:
         all_groups.extend(
             build_saizensen_groups(
                 memfs_files,
                 loose_rtex_files=rtex_files,
                 loose_rani_files=rani_files,
+                loose_rscn_files=rscn_files,
                 group_by_gallery=group_by_gallery,
                 museum_only=museum_only,
             )
@@ -3394,9 +3502,9 @@ class CapcomArcExtractorWindow:
             title="Select Game Archive or Texture File(s)",
             initialdir=initial,
             filetypes=[
-                ("Game Archives & Textures", "*.arc;*.tex;*.mbundle;*.memfs;*.membody;*.rtex;*.rani;*.bundle;*.unity3d;*.assets;*.dds;*.ktx;*.tga;*.emb;*.emz;*.pck;*.pak;*.pac;*.pie;*.wad;*.zip"),
+                ("Game Archives & Textures", "*.arc;*.tex;*.mbundle;*.memfs;*.membody;*.rtex;*.rani;*.rscn;*.bundle;*.unity3d;*.assets;*.dds;*.ktx;*.tga;*.emb;*.emz;*.pck;*.pak;*.pac;*.pie;*.wad;*.zip"),
                 ("Capcom .ARC / .TEX", "*.arc;*.tex"),
-                ("Blade Strangers (.MEMFS / .RTEX)", "*.memfs;*.membody;*.rtex;*.rani"),
+                ("Blade Strangers (.MEMFS / .RTEX / .RSCN)", "*.memfs;*.membody;*.rtex;*.rani;*.rscn"),
                 ("Digital Eclipse .MBUNDLE", "*.mbundle"),
                 ("Unity .BUNDLE / .ASSETS", "*.bundle;*.unity3d;*.assets"),
                 ("DirectX .DDS / KTX / TGA", "*.dds;*.ktx;*.tga"),
@@ -3483,7 +3591,7 @@ class CapcomArcExtractorWindow:
         lazy_cnt = 0
         for g in groups:
             cnt = len(g["entries"])
-            lazy_b = g.get("lazy_unity_bundles") or g.get("lazy_saizensen_rani")
+            lazy_b = g.get("lazy_unity_bundles") or g.get("lazy_saizensen_rani") or g.get("lazy_saizensen_rscn")
             if cnt == 0 and lazy_b:
                 lazy_cnt += len(lazy_b)
                 img_disp = f"{len(lazy_b)} bundle(s)"

@@ -3478,7 +3478,7 @@ class PDFConverterApp:
         dropped_arcs = []
         ripper_exts = {
             ".arc", ".tex", ".mbundle", ".bundle", ".unity3d", ".assets",
-            ".memfs", ".membody", ".rtex", ".rani",
+            ".memfs", ".membody", ".rtex", ".rani", ".rscn",
             ".dds", ".ktx", ".emb", ".emz", ".pck", ".pak", ".pac", ".pie", ".wad",
         }
         book_archive_exts = {".zip", ".7z", ".cbz", ".cb7", ".cbr", ".rar"}

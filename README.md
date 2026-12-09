@@ -56,7 +56,7 @@ Includes a **built-in Sumatra-style Comic & Artbook Reader**, **Visual Page Rear
     - **Capcom `.ARC` / `.TEX`** (*Capcom Fighting Collection 1 & 2*, *Marvel vs. Capcom Fighting Collection*, *Ultimate Marvel vs. Capcom 3*)
     - **Digital Eclipse `.MBUNDLE` / `bplist00`** (*Street Fighter 30th Anniversary Collection* — 1,596 Museum, Pitch, Making-Of, Portrait & Sprite Viewer scans)
     - **DirectX `DX10` `.DDS` & Unity `UnityFS` `.BUNDLE` / `.ASSETS`** (*SHINOBI: Art of Vengeance* `7016×2480` Digital Artbook spreads + character/boss atlases, *NINJA GAIDEN: Ragebound* Hayabusa/Kumori/Boss sprites & cutscenes)
-    - **Studio Saizensen `.MEMFS` / `.MEMBODY` / `.RTEX` / `.RANI`** (*Blade Strangers* — Story Portraits, Backgrounds, Cut-Ins, UI, Stage Art, and 11,300+ Fighter & Effect Sprite frames)
+    - **Studio Saizensen `.MEMFS` / `.MEMBODY` / `.RTEX` / `.RANI` / `.RSCN`** (*Blade Strangers* — 3D Stage Textures including Training Stage `m0000.rscn`, Story Portraits, Backgrounds, Cut-Ins, UI, and 11,300+ Fighter & Effect Sprite frames)
     - **Dimps `#EMB` / `#EMZ`** (*Super Street Fighter IV: Arcade Edition*), **Godot `.PCK`**, `.ZIP`/`.APK`, and **Universal Embedded `PNG`/`DDS`/`WEBP` Signature Carving** on custom `.pak`/`.pac`/`.pie`/`.wad`/`.bin` containers.
   - Auto-detects installed Steam games, previews full-color 4K–7K scans & transparent sprites live, sends previews to **👾 Aseprite** or **🧩 Sprite & Anatomy Studio**, and exports directly to lossless `.png` folders and/or 300 DPI `.pdf` artbooks.
 
