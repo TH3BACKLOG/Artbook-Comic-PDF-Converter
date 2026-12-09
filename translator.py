@@ -18,6 +18,7 @@ import atexit
 import base64
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -38,6 +39,7 @@ Image.MAX_IMAGE_PIXELS = None
 HAS_IMG2PDF = False
 try:
     import img2pdf
+    logging.getLogger("img2pdf").setLevel(logging.ERROR)
     HAS_IMG2PDF = True
 except ImportError:
     pass

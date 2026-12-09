@@ -19,6 +19,7 @@ Key Features:
 
 import gc
 import io
+import logging
 import os
 import re
 import stat
@@ -50,11 +51,12 @@ except ImportError:
 
 try:
     import img2pdf
+    logging.getLogger("img2pdf").setLevel(logging.ERROR)
 except ImportError:
     img2pdf = None
 
 
-SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".tif", ".gif"}
+SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".jp2", ".gif"}
 
 # Global registry of live BookEditor instances in the current process for direct cross-PDF drag-and-drop
 _ACTIVE_EDITORS: List["_BookEditorBase"] = []
@@ -772,9 +774,28 @@ class _BookEditorBase:
                                 pass
             elif self.book_source.is_dir():
                 img_files = sorted(
-                    [p for p in self.book_source.iterdir() if p.suffix.lower() in SUPPORTED_IMAGE_EXTS],
+                    [
+                        p for p in self.book_source.iterdir()
+                        if p.is_file()
+                        and p.suffix.lower() in SUPPORTED_IMAGE_EXTS
+                        and not p.name.startswith((".", "._"))
+                    ],
                     key=lambda x: _natural_key(x.name),
                 )
+                if not img_files:
+                    img_files = sorted(
+                        [
+                            p for p in self.book_source.rglob("*")
+                            if p.is_file()
+                            and p.suffix.lower() in SUPPORTED_IMAGE_EXTS
+                            and not p.name.startswith((".", "._"))
+                            and not any(
+                                part.startswith(".") or part in ("__MACOSX", "__pycache__", "logs")
+                                for part in p.relative_to(self.book_source).parts
+                            )
+                        ],
+                        key=lambda x: _natural_key(str(x.relative_to(self.book_source))),
+                    )
                 for f in img_files:
                     if self._closed:
                         break
@@ -2382,7 +2403,7 @@ class BookEditorPanel(_BookEditorBase, tk.Frame):
             on_save_callback=on_save_callback,
             on_before_save_callback=on_before_save_callback,
         )
-        if hasattr(self, "canvas"):
+        if self.winfo_exists() and hasattr(self, "canvas") and self.canvas.winfo_exists():
             self.canvas.bind("<ButtonPress-1>", lambda _e: self.focus_set(), add="+")
 
     def destroy(self):

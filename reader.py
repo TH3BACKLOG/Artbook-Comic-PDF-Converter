@@ -56,7 +56,7 @@ except ImportError:
     extract_archive_images = None
 
 
-SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".gif"}
+SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".jp2", ".gif"}
 
 
 class _ComicReaderBase:
@@ -687,13 +687,43 @@ class _ComicReaderBase:
                 return
 
         elif self.book_source.is_dir():
+            def _nat_rel_key(path_obj: Path):
+                try:
+                    rel_s = str(path_obj.relative_to(self.book_source))
+                except Exception:
+                    rel_s = path_obj.name
+                return [int(c) if c.isdigit() else c.lower() for c in re.split(r'(\d+)', rel_s)]
+
             files = sorted(
-                [p for p in self.book_source.iterdir() if p.suffix.lower() in SUPPORTED_IMAGE_EXTS],
-                key=lambda x: [int(c) if c.isdigit() else c.lower() for c in re.split(r'(\d+)', x.name)]
+                [
+                    p for p in self.book_source.iterdir()
+                    if p.is_file()
+                    and p.suffix.lower() in SUPPORTED_IMAGE_EXTS
+                    and not p.name.startswith((".", "._"))
+                ],
+                key=_nat_rel_key,
             )
+            if not files:
+                files = sorted(
+                    [
+                        p for p in self.book_source.rglob("*")
+                        if p.is_file()
+                        and p.suffix.lower() in SUPPORTED_IMAGE_EXTS
+                        and not p.name.startswith((".", "._"))
+                        and not any(
+                            part.startswith(".") or part in ("__MACOSX", "__pycache__", "logs")
+                            for part in p.relative_to(self.book_source).parts
+                        )
+                    ],
+                    key=_nat_rel_key,
+                )
             for p in files:
                 self.image_entries.append(p)
-                self.page_labels.append(p.name)
+                try:
+                    rel_lbl = str(p.relative_to(self.book_source))
+                except Exception:
+                    rel_lbl = p.name
+                self.page_labels.append(rel_lbl)
             self.total_pages = len(self.image_entries)
 
         elif self.book_source.is_file() and ext in SUPPORTED_IMAGE_EXTS:
@@ -1754,7 +1784,7 @@ class ComicReaderPanel(_ComicReaderBase, tk.Frame):
     ):
         tk.Frame.__init__(self, parent)
         self._init_reader(parent, book_source, dark_mode=dark_mode, initial_page=initial_page)
-        if hasattr(self, "canvas"):
+        if self.winfo_exists() and hasattr(self, "canvas") and self.canvas.winfo_exists():
             self.canvas.bind("<ButtonPress-1>", lambda _e: self.focus_set(), add="+")
 
 

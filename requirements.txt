@@ -13,8 +13,9 @@ send2trash>=1.8.0
 # 7-Zip / CB7 Archive Extraction Support
 py7zr>=1.0.0
 
-# Windows Drag-and-Drop Integration (64-bit safe)
+# Windows Drag-and-Drop & OLE Shell Integration (64-bit safe)
 windnd>=1.0.7
+pywin32>=306; sys_platform == "win32"
 
 # Offline Text-to-Speech Narration
 pyttsx3>=2.90

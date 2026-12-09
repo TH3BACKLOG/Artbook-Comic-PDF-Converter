@@ -25,6 +25,8 @@ def extract_text_from_pdf_page(pdf_doc, page_idx: int) -> str:
     """Extracts all text characters from a PDF page via pypdfium2 textpage."""
     if not pdf_doc or page_idx < 0 or page_idx >= len(pdf_doc):
         return ""
+    page = None
+    tp = None
     try:
         page = pdf_doc.get_page(page_idx)
         tp = page.get_textpage()
@@ -35,6 +37,17 @@ def extract_text_from_pdf_page(pdf_doc, page_idx: int) -> str:
         return cleaned
     except Exception:
         return ""
+    finally:
+        if tp is not None:
+            try:
+                tp.close()
+            except Exception:
+                pass
+        if page is not None:
+            try:
+                page.close()
+            except Exception:
+                pass
 
 
 def clean_text_for_speech(raw_text: str) -> str:

@@ -21,7 +21,7 @@ Includes a **built-in Sumatra-style Comic & Artbook Reader**, **Visual Page Rear
   - **Preserve Subfolder Hierarchy**: Mirror relative source subfolder paths inside custom output directories (`📁 Preserve subfolder directory structure in custom output` / `--preserve-dir-structure`).
 
 - **📖 Built-in Comic & Artbook Reader (`reader.py` & `reader.bat`)**:
-  - High-speed reader powered by `pypdfium2` & Pillow—reads `.pdf`, image folders, and `.zip`/`.cbz`/`.7z`/`.cb7` archives directly in memory without permanent disk extraction.
+  - High-speed reader powered by `pypdfium2` & Pillow—reads `.pdf`, image folders (including nested multi-chapter subfolders and `.tif`/`.jp2` scans), and `.zip`/`.cbz`/`.7z`/`.cb7` archives directly in memory without permanent disk extraction.
   - **Single & Double-Page Spreads**: Supports Western Left-to-Right and Manga Right-to-Left reading modes.
   - **Spread Alignment & Auto Landscape Splashes**: 1-click toolbar toggle (`★ Cover Alone`, `📖 1-2 Paired`, `📘 Cover + Back` / hotkeys `C` & `O`) to align facing pages, plus automatic standalone display for wide 2-page panorama scans.
   - **Smooth 2-Stage Zoom, Canvas Panning & Edge-Directed Upscaling**: LRU page caching, debounced 2-stage zoom (`BILINEAR` preview -> `LANCZOS` settle), click-and-drag zoomed panning, A/B `✨ Smooth Upscale` (`2x Smooth`, `2x Crisp`, `4x Ultra`, `Auto-Upscale`) with background next-page pre-upscaling, `👾 Aseprite` export, Text-to-Speech (`tts_helper.py`) narration with auto-flip, and Windows Explorer context-menu registration (`register_windows_reader.bat`).
@@ -40,7 +40,7 @@ Includes a **built-in Sumatra-style Comic & Artbook Reader**, **Visual Page Rear
 
 - **🧹 Duplicate & Redundant File Manager**:
   - Multi-folder, recursive, and cross-folder scanning for lower-res PDFs superseded by `[300 DPI]` versions, already-converted archives/folders, and exact SHA-256 binary duplicates.
-  - Safe disposal to the **Windows Recycle Bin** (`send2trash`) and strict **Subfolder Preservation Guard** when cleaning source scan folders.
+  - Safe disposal to the **Windows Recycle Bin** (`send2trash` + native Windows `SHFileOperationW` fallback), built-in application source/config protection, and strict **Subfolder Preservation Guard** when cleaning source scan folders.
 
 - **🖥️ Unified Top-Tabbed Studio GUI (`gui.py`)**:
   - **7 Top-Level Program Tabs** for instant 1-click switching across every tool in the suite: **`📚 PDF Converter`**, **`🌐 Translator`**, **`📖 Comic Reader`**, **`✏️ Page Editor`**, **`🕹️ Game Gallery Ripper`**, **`🧹 Duplicate Cleaner`**, and **`🧩 Sprite & Art Apps`** (each with optional `↗ Pop Out Window` support).
@@ -86,7 +86,7 @@ python reader.py "path/to/artbook.pdf"
 Convert a single folder or batch-convert recursively while preserving subfolder structure:
 ```bash
 python folder_to_pdf.py "path/to/my_book_folder"
-python folder_to_pdf.py -a -r -o "D:\MyPDFs" --preserve-dir-structure
+python folder_to_pdf.py --all -r -o "D:\MyPDFs" --preserve-dir-structure
 ```
 
 Translate an existing PDF or re-render to 300 DPI:

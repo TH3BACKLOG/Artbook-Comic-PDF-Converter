@@ -1434,7 +1434,13 @@ class PDFConverterApp:
             self.reader_empty_lbl.pack_forget()
 
         from reader import ComicReaderPanel
-        self.embedded_reader_panel = ComicReaderPanel(self.reader_host_frame, book_path, dark_mode=self.dark_mode)
+        panel = ComicReaderPanel(self.reader_host_frame, book_path, dark_mode=self.dark_mode)
+        if not panel.winfo_exists():
+            self.embedded_reader_panel = None
+            if self.reader_empty_lbl.winfo_exists():
+                self.reader_empty_lbl.pack(fill=tk.BOTH, expand=True)
+            return
+        self.embedded_reader_panel = panel
         self.embedded_reader_panel.pack(fill=tk.BOTH, expand=True)
         self.reader_book_var.set(str(book_path))
         self.log(f"📖 Opened '{book_path.name}' in Comic Reader tab.")
@@ -1472,12 +1478,18 @@ class PDFConverterApp:
             self.editor_empty_lbl.pack_forget()
 
         from book_editor import BookEditorPanel
-        self.embedded_editor_panel = BookEditorPanel(
+        panel = BookEditorPanel(
             self.editor_left_pane,
             book_path,
             dark_mode=self.dark_mode,
             on_save_callback=lambda _saved: self.scan_books(),
         )
+        if not panel.winfo_exists():
+            self.embedded_editor_panel = None
+            if self.editor_empty_lbl.winfo_exists():
+                self.editor_empty_lbl.pack(fill=tk.BOTH, expand=True)
+            return
+        self.embedded_editor_panel = panel
         self.embedded_editor_panel.pack(fill=tk.BOTH, expand=True)
         self.editor_book_var.set(str(book_path))
         self.log(f"✏️ Opened '{book_path.name}' in Page Editor tab.")
@@ -1567,12 +1579,18 @@ class PDFConverterApp:
             self.editor_right_empty_lbl.pack_forget()
 
         from book_editor import BookEditorPanel
-        self.embedded_editor_panel_right = BookEditorPanel(
+        panel = BookEditorPanel(
             self.editor_right_pane,
             book_path,
             dark_mode=self.dark_mode,
             on_save_callback=lambda _saved: self.scan_books(),
         )
+        if not panel.winfo_exists():
+            self.embedded_editor_panel_right = None
+            if self.editor_right_empty_lbl.winfo_exists():
+                self.editor_right_empty_lbl.pack(fill=tk.BOTH, expand=True)
+            return
+        self.embedded_editor_panel_right = panel
         self.embedded_editor_panel_right.pack(fill=tk.BOTH, expand=True)
         self.editor_book2_var.set(str(book_path))
         self.log(f"📖⇄📖 Opened '{book_path.name}' side-by-side — drag pages between PDFs to MOVE them, or drag to Desktop to COPY PNG!")

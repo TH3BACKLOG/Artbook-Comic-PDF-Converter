@@ -17,6 +17,7 @@ Features:
 """
 
 import io
+import logging
 import os
 import re
 import shutil
@@ -68,6 +69,7 @@ except ImportError:
 
 try:
     import img2pdf
+    logging.getLogger("img2pdf").setLevel(logging.ERROR)
 except ImportError:
     img2pdf = None
 

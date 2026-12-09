@@ -10,6 +10,7 @@ import sys
 import re
 import time
 import shutil
+import logging
 import hashlib
 import threading
 import argparse
@@ -19,6 +20,41 @@ from PIL import Image, ImageOps
 
 # Disable decompression bomb limits for large scans / foldouts
 Image.MAX_IMAGE_PIXELS = None
+
+APP_ROOT_DIR = Path(__file__).resolve().parent
+EXCLUDED_SCAN_DIRS = {"__MACOSX", "__pycache__", "logs"}
+PROTECTED_APP_FILENAMES = {
+    "agents.md",
+    "gemini.md",
+    "readme.md",
+    "requirements.txt",
+    "settings.json",
+    ".gitignore",
+}
+PROTECTED_APP_EXTS = {".py", ".pyw", ".bat", ".cmd", ".ps1"}
+
+
+def is_protected_app_file(path: Path) -> bool:
+    """Returns True if `path` is one of the converter studio's own code, script, config, or log files."""
+    try:
+        resolved = Path(path).resolve()
+    except Exception:
+        return False
+    if resolved == APP_ROOT_DIR:
+        return True
+    if APP_ROOT_DIR in resolved.parents:
+        rel_parts = resolved.relative_to(APP_ROOT_DIR).parts
+        if not rel_parts:
+            return True
+        top_part = rel_parts[0]
+        if top_part.startswith(".") or top_part in ("__pycache__", "logs", "models", "tools"):
+            return True
+        if len(rel_parts) == 1 and (
+            resolved.name.lower() in PROTECTED_APP_FILENAMES
+            or resolved.suffix.lower() in PROTECTED_APP_EXTS
+        ):
+            return True
+    return False
 
 # Supported image extensions
 IMAGE_EXTENSIONS = {
@@ -33,6 +69,7 @@ ARCHIVE_EXTENSIONS = {
 # Optional lossless embedding via img2pdf if installed
 try:
     import img2pdf
+    logging.getLogger("img2pdf").setLevel(logging.ERROR)
     HAS_IMG2PDF = True
 except ImportError:
     HAS_IMG2PDF = False
@@ -122,14 +159,14 @@ def find_image_folders(root: Path, recursive: bool = True) -> list[Path]:
 
     if recursive:
         for dirpath, dirnames, _ in os.walk(root):
-            # Skip hidden / macOS dirs
-            dirnames[:] = [d for d in dirnames if not d.startswith('.') and d != '__MACOSX']
+            # Skip hidden / macOS / internal cache & log dirs
+            dirnames[:] = [d for d in dirnames if not d.startswith('.') and d not in EXCLUDED_SCAN_DIRS]
             p = Path(dirpath)
             if p != root and get_image_files_in_folder(p):
                 image_folders.append(p)
     else:
         for item in root.iterdir():
-            if item.is_dir() and not item.name.startswith('.') and item.name != '__MACOSX':
+            if item.is_dir() and not item.name.startswith('.') and item.name not in EXCLUDED_SCAN_DIRS:
                 if get_image_files_in_folder(item):
                     image_folders.append(item)
 
@@ -150,7 +187,7 @@ def find_pdf_files(root: Path, recursive: bool = True) -> list[Path]:
     try:
         if recursive:
             for dirpath, dirnames, filenames in os.walk(root):
-                dirnames[:] = [d for d in dirnames if not d.startswith('.') and d != '__MACOSX']
+                dirnames[:] = [d for d in dirnames if not d.startswith('.') and d not in EXCLUDED_SCAN_DIRS]
                 for fn in filenames:
                     if fn.lower().endswith('.pdf'):
                         fl = fn.lower()
@@ -184,7 +221,7 @@ def find_comic_archives(root: Path, recursive: bool = True) -> list[Path]:
     try:
         if recursive:
             for dirpath, dirnames, filenames in os.walk(root):
-                dirnames[:] = [d for d in dirnames if not d.startswith('.') and d != '__MACOSX']
+                dirnames[:] = [d for d in dirnames if not d.startswith('.') and d not in EXCLUDED_SCAN_DIRS]
                 for fn in filenames:
                     ext = Path(fn).suffix.lower()
                     if ext in ('.cbr', '.cbz', '.cb7', '.cbt'):
@@ -269,12 +306,32 @@ def extract_archive_images(archive_path: Path, dest_dir: Path) -> list[Path]:
         except Exception:
             pass
 
+    # 2b. Try pure-Python py7zr (for 7Z / CB7)
+    if archive_path.suffix.lower() in ('.7z', '.cb7'):
+        try:
+            import py7zr
+            with py7zr.SevenZipFile(archive_path, mode='r') as sz:
+                targets = [
+                    n for n in sz.getnames()
+                    if Path(n).suffix.lower() in IMAGE_EXTENSIONS and not Path(n).name.startswith(('._', '.'))
+                ]
+                if targets:
+                    sz.extract(path=dest_dir, targets=targets)
+            extracted = [p for p in dest_dir.rglob('*') if p.is_file() and is_valid_image_file(p)]
+            if extracted:
+                extracted.sort(key=lambda p: natural_sort_key(p.name))
+                return extracted
+        except Exception:
+            pass
+
+    no_win_flag = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
     # 3. Try 7-Zip (handles CBR/RAR, 7Z, CBZ, etc.)
     seven_z = find_7z_binary()
     if seven_z:
         try:
             cmd = [seven_z, "e", "-y", f"-o{dest_dir}", str(archive_path)]
-            subprocess.run(cmd, capture_output=True, check=False)
+            subprocess.run(cmd, capture_output=True, check=False, creationflags=no_win_flag)
             extracted = [p for p in dest_dir.iterdir() if p.is_file() and is_valid_image_file(p)]
             if extracted:
                 extracted.sort(key=lambda p: natural_sort_key(p.name))
@@ -287,7 +344,7 @@ def extract_archive_images(archive_path: Path, dest_dir: Path) -> list[Path]:
     if unrar:
         try:
             cmd = [unrar, "e", "-y", str(archive_path), str(dest_dir) + "\\"]
-            subprocess.run(cmd, capture_output=True, check=False)
+            subprocess.run(cmd, capture_output=True, check=False, creationflags=no_win_flag)
             extracted = [p for p in dest_dir.iterdir() if p.is_file() and is_valid_image_file(p)]
             if extracted:
                 extracted.sort(key=lambda p: natural_sort_key(p.name))
@@ -493,7 +550,12 @@ def safe_delete_path(target: Path, to_trash: bool = True) -> tuple[bool, str]:
             "0. output", "0. Translated", "Windows", "Program Files", "System32",
             "Desktop", "Documents", "Downloads"
         }
-        if resolved == resolved.parent or resolved.name in protected_names or resolved.name.startswith(".git"):
+        if (
+            resolved == resolved.parent
+            or resolved.name in protected_names
+            or resolved.name.startswith(".git")
+            or is_protected_app_file(resolved)
+        ):
             return False, f"Safety guard prevented deletion of protected target: {resolved.name}"
 
         # Recycle bin mode (never silently permanently delete when to_trash=True)
@@ -630,7 +692,7 @@ def find_all_duplicates(
 
         file_iter = s_path.rglob('*') if recursive else s_path.glob('*')
         for p in file_iter:
-            if '.git' in p.parts:
+            if '.git' in p.parts or '__pycache__' in p.parts or is_protected_app_file(p):
                 continue
             if p.is_file() and p not in seen_paths:
                 seen_paths.add(p)
@@ -1844,7 +1906,7 @@ def main():
 
         if args.clean_duplicates:
             to_trash = not args.permanent_delete
-            dest_mode = "Recycle Bin" if (to_trash and HAS_SEND2TRASH) else "PERMANENT DELETION"
+            dest_mode = "Recycle Bin" if (to_trash and (HAS_SEND2TRASH or os.name == "nt")) else "PERMANENT DELETION"
             print(f"\nDisposal Mode: {dest_mode}")
             try:
                 confirm = input(f"Proceed with deleting {len(dupes)} duplicate file(s)? [y/N]: ").strip().lower()
