@@ -151,6 +151,11 @@
   - **Dimps `#EMB` / `#EMZ`, Godot `.pck` (`GDPC`), `.zip`/`.apk`, and Universal Signature Carver** (`PNG`, `DDS`, `WEBP` carving on unknown `.pak`/`.pac`/`.pie`/`.wad`/`.bin` containers).
 - Integrated into `gui.py` via the top-bar `🕹️ Game Gallery & Asset Ripper` button and main-window drag-and-drop, with live artwork preview, Aseprite/Sprite Studio handoff, and 1-click export to lossless PNG folders and/or 300 DPI Artbook PDFs.
 
+### `steam_asset_ripper.py` & `steam_asset_ripper.bat` (Universal Steam Library Music, Artwork & Spritesheet Ripper)
+- Pure-Python, strictly read-only CLI and interactive Steam Library asset extractor that discovers **all** installed Steam games across every drive via `libraryfolders.vdf`, `appmanifest_*.acf`, `steamapps/music` Soundtracks, and `appcache/librarycache` official artwork:
+  - **Music & Audio Extraction**: Extracts loose audio (`.ogg`, `.wav`, `.mp3`, `.flac`, `.m4a`, `.opus`, `.mid`, Capcom `.sngw` -> `.ogg`), FMOD Sound Banks (`.bank`/`.fsb` `FSB5` -> `.wav`/`.mp3`/`.fsb`), Wwise Sound Banks & Packs (`.bnk` `BKHD/DIDX/DATA` & `.pck` `AKPK` -> `.wem`/`.wav`), CRIWARE (`AFS2` `.awb` -> `.hca`/`.adx`), Capcom `.arc` audio, Godot `.pck`, Ren'Py `.rpa`, `.zip`/`.7z`/`.apk`, and universal embedded audio signature carving (`OggS`, `RIFF WAVE`, `MThd` MIDI) with Music vs. SFX separation and optional `--convert-audio wav|ogg|mp3` via `vgmstream-cli` or `ffmpeg`.
+  - **Artwork & Spritesheet Extraction**: Pulls Steam Library Cache Hero/Logo/Capsule art, loose images, Ren'Py `.rpa` images, and delegates to `capcom_arc_extractor.py`'s full multi-engine scanner (Unity, Capcom MT, Digital Eclipse, Studio Saizensen, Godot, DDS, signature carver). Automatically classifies extracted images into `Artwork/` vs `Spritesheets/` using path heuristics plus power-of-two/alpha-transparency analysis, deduplicates via SHA-256, and supports `--make-pdf` 300 DPI Artbook PDF compilation.
+
 ### `logs/` (Diagnostics)
 - `startup.log`: Timestamped launches from `start.bat`.
 - `activity.log`: Application events from GUI sessions.

@@ -60,6 +60,10 @@ Includes a **built-in Sumatra-style Comic & Artbook Reader**, **Visual Page Rear
     - **Dimps `#EMB` / `#EMZ`** (*Super Street Fighter IV: Arcade Edition*), **Godot `.PCK`**, `.ZIP`/`.APK`, and **Universal Embedded `PNG`/`DDS`/`WEBP` Signature Carving** on custom `.pak`/`.pac`/`.pie`/`.wad`/`.bin` containers.
   - Auto-detects installed Steam games, previews full-color 4K–7K scans & transparent sprites live, sends previews to **👾 Aseprite** or **🧩 Sprite & Anatomy Studio**, and exports directly to lossless `.png` folders and/or 300 DPI `.pdf` artbooks.
 
+- **🎵 Universal Steam Library Asset Ripper (`steam_asset_ripper.py` & `steam_asset_ripper.bat`)**:
+  - Auto-discovers **every installed game across all Steam libraries** (`libraryfolders.vdf` + `appmanifest_*.acf`), Steam Soundtrack DLCs, and official Steam Library Cache artwork.
+  - Extracts **Music / OSTs** (loose audio, Capcom `.sngw`/`.arc`, FMOD `.bank`/`.fsb`, Wwise `.bnk`/`.pck`/`.wem`, CRIWARE `.awb`, Godot `.pck`, Ren'Py `.rpa`, `.zip`/`.7z`, and universal `OggS`/`WAVE`/`MIDI` signature carving), **Artwork**, and **Spritesheets** (auto-classified into clean `Music/`, `Artwork/`, and `Spritesheets/` folders with SHA-256 deduplication and optional `--make-pdf` / `--convert-audio`).
+
 ---
 
 ## 🚀 Quick Start
@@ -111,6 +115,8 @@ python folder_to_pdf.py "path/to/my_book.pdf" --high-res
 ├── upscale_helper.py             # Smooth Anti-Ringing Page Upscaler (OpenCV CIE-LAB, Tiled ONNX & Real-ESRGAN)
 ├── capcom_arc_extractor.py       # Universal Game Gallery, Sprite & Archive Ripper (.ARC, .MBUNDLE, Unity .BUNDLE, .DDS, #EMB, .PCK)
 ├── capcom_extractor.bat          # Standalone launcher for Game Gallery & Asset Ripper
+├── steam_asset_ripper.py         # Universal Steam Library Music, Artwork & Spritesheet Ripper (CLI & Interactive)
+├── steam_asset_ripper.bat        # Double-click launcher for Steam Library Asset Ripper
 ├── start.bat                     # Interactive GUI launcher with diagnostics logging
 ├── convert_folders_to_pdf.bat    # Drag-and-drop quick folder converter
 ├── register_windows_reader.bat   # Windows Explorer context menu & file association setup
