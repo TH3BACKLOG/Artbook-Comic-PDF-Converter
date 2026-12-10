@@ -53,6 +53,7 @@ import struct
 import string
 import hashlib
 import zipfile
+import tempfile
 import argparse
 import threading
 import subprocess
@@ -91,12 +92,13 @@ except Exception:
 
 LOOSE_AUDIO_EXTS = {
     ".ogg", ".oga", ".wav", ".mp3", ".flac", ".m4a", ".aac",
-    ".opus", ".wma", ".aiff", ".aif", ".mid", ".midi", ".sngw",
+    ".opus", ".wma", ".xwma", ".aiff", ".aif", ".mid", ".midi", ".sngw",
     ".xwm", ".adx", ".hca", ".wem",
 }
 
 AUDIO_CONTAINER_EXTS = {
     ".bank", ".fsb", ".bnk", ".pck", ".awb", ".acb", ".resource",
+    ".xwb", ".mbundle", ".bundle", ".unity3d",
     ".arc", ".zip", ".7z", ".apk", ".rpa", ".pak", ".win", ".dat", ".bin",
 }
 
@@ -135,14 +137,21 @@ SPRITE_KEYWORDS = (
     "skeleton", "rig", "parts", "bodyparts", "weapons", "items", "props",
 )
 
+STAGE_KEYWORDS = (
+    "stage", "stages", "arena", "skybox", "parallax", "tilemap", "tileset",
+    "rscn", "3d stage", "background", "backdrop", "bg_", "/bg/", "\\bg\\",
+    "level_", "map_", "terrain", "ground", "floor", "battlefield", "dojo",
+    "temple", "castle", "city_bg", "scenery", "environment", "env_",
+)
+
 ARTWORK_KEYWORDS = (
     "artbook", "artwork", "gallery", "museum", "concept", "illustration",
     "illust", "keyart", "key_art", "poster", "cover", "title_screen",
-    "titlescreen", "loading", "wallpaper", "background", "bg_", "/bg/",
-    "\\bg\\", "backdrop", "portrait", "bust", "cutin", "cut_in", "cutscene",
-    "cg_", "/cg/", "\\cg\\", "ending", "story", "comic", "manga", "manual",
-    "sketch", "pitch", "making", "flyer", "marquee", "cabinet", "boxart",
-    "banner", "hero", "splash", "promo", "card", "tarot", "pinup",
+    "titlescreen", "loading", "wallpaper", "portrait", "bust", "cutin",
+    "cut_in", "cutscene", "cg_", "/cg/", "\\cg\\", "ending", "story",
+    "comic", "manga", "manual", "sketch", "pitch", "making", "flyer",
+    "marquee", "cabinet", "boxart", "banner", "hero", "splash", "promo",
+    "card", "tarot", "pinup", "versus", "vs_screen", "select_portrait",
 )
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -233,6 +242,12 @@ class SteamGame:
     engines: list[str] = field(default_factory=list)
     soundtrack_dirs: list[Path] = field(default_factory=list)
     library_cache_files: list[Path] = field(default_factory=list)
+    is_leftover: bool = False
+    access_status: str = ""
+    access_note: str = ""
+    has_music_access: bool = False
+    has_sprite_access: bool = False
+    has_stage_access: bool = False
 
     @property
     def display_label(self) -> str:
@@ -380,24 +395,162 @@ def detect_game_engines(game_dir: Path, max_depth: int = 3) -> list[str]:
                     add("Digital Eclipse")
                 elif ext == ".memfs":
                     add("Studio Saizensen")
+                elif ext in (".ucas", ".utoc"):
+                    add("Unreal IoStore (Encrypted)")
                 elif ext == ".pak":
                     add("Unreal/PAK")
+                elif ext == ".pk":
+                    try:
+                        with open(root_p / fn, "rb") as f:
+                            magic = f.read(4)
+                        if magic == b"SUPK":
+                            add("SUPK Encrypted (.pk)")
+                        else:
+                            add("Proprietary (.pk)")
+                    except Exception:
+                        add("Proprietary (.pk)")
                 elif ext == ".rpa":
                     add("Ren'Py")
-                elif ext in (".bank", ".fsb"):
+                elif ext in (".bank", ".fsb", ".resource"):
                     add("FMOD")
                 elif ext in (".bnk", ".wem"):
                     add("Wwise")
+                elif ext in (".xwb", ".xwma"):
+                    add("XACT Audio")
                 elif ext in (".awb", ".acb"):
                     add("CRIWARE")
                 elif ext in (".ogg", ".wav", ".mp3", ".flac", ".sngw"):
                     add("Loose Audio")
                 elif ext in (".dds", ".tga", ".png"):
-                    pass
+                    add("Loose Images")
+                elif ext == "" and fl not in ("globalgamemanagers", "metadata"):
+                    try:
+                        with open(root_p / fn, "rb") as f:
+                            magic = f.read(8)
+                        if magic.startswith(b"\x89PNG\r\n\x1a\n"):
+                            add("Extensionless PNGs")
+                    except Exception:
+                        pass
     except Exception:
         pass
 
     return engines
+
+
+def _quick_folder_is_leftover(game_dir: Path) -> bool:
+    """Return True if an un-manifested folder in steamapps/common is an uninstalled/empty leftover."""
+    try:
+        total_bytes = 0
+        file_count = 0
+        has_exe_or_asset = False
+        for root, dirs, files in os.walk(game_dir):
+            dirs[:] = [d for d in dirs if d.lower() not in SKIP_DIR_NAMES]
+            for fn in files:
+                file_count += 1
+                fp = Path(root) / fn
+                ext = fp.suffix.lower()
+                if ext in (".exe", ".arc", ".mbundle", ".bundle", ".assets", ".pck", ".pak", ".pk", ".memfs", ".ogg", ".wav", ".mp3", ".sngw", ".wem", ".png"):
+                    has_exe_or_asset = True
+                try:
+                    total_bytes += fp.stat().st_size
+                except OSError:
+                    pass
+                if total_bytes > 5_000_000 and has_exe_or_asset:
+                    return False
+                if file_count > 400:
+                    return not has_exe_or_asset
+        return (file_count == 0) or (not has_exe_or_asset and total_bytes < 5_000_000)
+    except Exception:
+        return True
+
+
+def analyze_game_access(game: SteamGame) -> None:
+    """
+    Populate human-readable access diagnostics on a SteamGame explaining
+    which asset types (Music, Artwork, Sprites, Stages) are directly accessible
+    and why any game is locked/encrypted or uninstalled.
+    """
+    eng = set(game.engines)
+
+    if game.is_leftover:
+        game.has_music_access = False
+        game.has_sprite_access = False
+        game.has_stage_access = False
+        game.access_status = "📁 Leftover Folder"
+        game.access_note = (
+            "No Steam appmanifest found and folder has no game binaries/assets "
+            "(likely uninstalled on Steam with leftover config/save files)."
+        )
+        return
+
+    music_engines = {
+        "Loose Audio", "FMOD", "Wwise", "CRIWARE", "XACT Audio",
+        "Capcom MT", "Digital Eclipse", "Studio Saizensen", "Godot", "Ren'Py", "Unity",
+    }
+    sprite_engines = {
+        "Capcom MT", "Digital Eclipse", "Studio Saizensen", "Unity",
+        "Godot", "Ren'Py", "Loose Images", "Extensionless PNGs", "GameMaker",
+    }
+
+    has_music = bool(eng & music_engines) or bool(game.soundtrack_dirs)
+    has_sprites = bool(eng & sprite_engines)
+    has_stages = has_sprites
+
+    encrypted_tags = [e for e in game.engines if "Encrypted" in e or "Proprietary" in e]
+    is_ue_only = ("Unreal" in eng or "Unreal/PAK" in eng) and not (has_music or has_sprites)
+
+    game.has_music_access = has_music
+    game.has_sprite_access = has_sprites
+    game.has_stage_access = has_stages
+
+    if encrypted_tags and not has_music and not has_sprites:
+        tag_str = ", ".join(encrypted_tags)
+        game.access_status = "🔒 Encrypted (Steam Art Only)"
+        if "SUPK" in tag_str:
+            game.access_note = (
+                "Packed inside encrypted 3goo SUPK archive (.pk). Raw music & sprites cannot be "
+                "read without the proprietary decryption key; Steam Library Artwork is still accessible."
+            )
+        elif "IoStore" in tag_str:
+            game.access_note = (
+                "Unreal Engine 4/5 IoStore (.ucas/.utoc) encrypted archive. Requires game-specific "
+                "AES decryption key + FModel/UECastoc; Steam Library Artwork is still accessible."
+            )
+        else:
+            game.access_note = (
+                f"Proprietary/encrypted container ({tag_str}). Direct music/sprite access is locked; "
+                "Steam Library Artwork is still accessible."
+            )
+    elif is_ue_only:
+        game.access_status = "🔒 Unreal PAK (AES/Cooked)"
+        game.access_note = (
+            "Unreal Engine cooked/encrypted .pak archive. Standard ripper can pull Steam Library Art "
+            "and carve any unencrypted streams, but cooked UE4/UE5 assets usually require an AES key."
+        )
+    elif has_music and has_sprites:
+        game.access_status = "✅ Full (Music + Sprites + Stages)"
+        game.access_note = (
+            f"Direct read access via {', '.join(game.engines[:4])}. "
+            "Supports Music/OST extraction, Artwork, Stages, and Sequenced Move Sprite Sheets."
+        )
+    elif has_music:
+        game.access_status = "🎵 Music + Steam Art"
+        game.access_note = (
+            f"Audio accessible ({', '.join(game.engines[:3])}). "
+            "Sprites/textures are in a custom/binary format; Steam Library Artwork is also available."
+        )
+    elif has_sprites:
+        game.access_status = "🖼️ Art + Sprites (No Audio Bank)"
+        game.access_note = (
+            f"Visual assets accessible ({', '.join(game.engines[:3])}), "
+            "but no standard loose/bank audio files were detected (audio may be in a custom .bin or video)."
+        )
+    else:
+        game.access_status = "⚠️ Custom Format (Carver / Art)"
+        game.access_note = (
+            "Custom proprietary binary format (.bin/.dat/.grc). Ripper will pull Steam Library Art "
+            "and run the universal PNG/OGG/WAV signature carver."
+        )
 
 
 def _find_library_cache_art(steam_roots: list[Path], app_id: str) -> list[Path]:
@@ -490,7 +643,7 @@ def discover_all_steam_games(include_engine_scan: bool = True) -> list[SteamGame
             cache_art = _find_library_cache_art(steam_roots, app_id)
             engines = detect_game_engines(install_dir) if include_engine_scan else []
 
-            games.append(SteamGame(
+            g_obj = SteamGame(
                 app_id=app_id,
                 name=app_name,
                 install_dir=install_dir,
@@ -499,7 +652,11 @@ def discover_all_steam_games(include_engine_scan: bool = True) -> list[SteamGame
                 engines=engines,
                 soundtrack_dirs=matched_music,
                 library_cache_files=cache_art,
-            ))
+                is_leftover=False,
+            )
+            if include_engine_scan:
+                analyze_game_access(g_obj)
+            games.append(g_obj)
 
         # 2. Catch any un-manifested game folders in steamapps/common
         if common.is_dir():
@@ -515,15 +672,20 @@ def discover_all_steam_games(include_engine_scan: bool = True) -> list[SteamGame
                 if norm in seen_dirs:
                     continue
                 seen_dirs.add(norm)
-                engines = detect_game_engines(child) if include_engine_scan else []
-                games.append(SteamGame(
+                leftover = _quick_folder_is_leftover(child)
+                engines = [] if leftover else (detect_game_engines(child) if include_engine_scan else [])
+                g_obj = SteamGame(
                     app_id="",
                     name=child.name,
                     install_dir=child,
                     library_root=sr,
                     size_bytes=0,
                     engines=engines,
-                ))
+                    is_leftover=leftover,
+                )
+                if include_engine_scan:
+                    analyze_game_access(g_obj)
+                games.append(g_obj)
 
     games.sort(key=lambda g: g.name.lower())
     return games
@@ -1093,9 +1255,150 @@ def carve_embedded_audio(file_path: Path, max_scan_mb: int = 512) -> list[tuple[
     return results
 
 
+def scan_xact_xwb(xwb_path: Path) -> list[tuple[str, bytes]]:
+    """
+    Pure-Python Microsoft XACT Wave Bank (.xwb, magic 'WBND' / 'DNBW') extractor.
+    Unlocks PCM/ADPCM/WMA audio from Guilty Gear XX Accent Core Plus R and Xbox/PC ports.
+    """
+    results: list[tuple[str, bytes]] = []
+    try:
+        with open(xwb_path, "rb") as f:
+            hdr = f.read(52)
+            if len(hdr) < 52 or hdr[:4] not in (b"WBND", b"DNBW"):
+                return results
+            endian = "<" if hdr[:4] == b"WBND" else ">"
+            version = struct.unpack_from(f"{endian}I", hdr, 4)[0]
+            # Segment table starts at offset 12 (v42+) or offset 8 (older)
+            seg_off = 12 if version >= 42 else 8
+            # 5 segments: BankData, EntryMetaData, SeekTables, EntryNames, EntryWaveData
+            f.seek(seg_off)
+            segs = []
+            for _ in range(5):
+                so, sl = struct.unpack(f"{endian}II", f.read(8))
+                segs.append((so, sl))
+            bank_off, bank_len = segs[0]
+            meta_off, meta_len = segs[1]
+            name_off, name_len = segs[3]
+            wave_off, wave_len = segs[4]
+            if bank_len < 16 or meta_len < 16 or wave_len < 16:
+                return results
+
+            f.seek(bank_off)
+            bank_data = f.read(min(bank_len, 256))
+            flags, entry_count = struct.unpack_from(f"{endian}II", bank_data, 0)
+            if entry_count == 0 or entry_count > 10_000:
+                return results
+            entry_meta_size = struct.unpack_from(f"{endian}I", bank_data, 72)[0] if len(bank_data) >= 84 else 24
+            entry_name_size = struct.unpack_from(f"{endian}I", bank_data, 76)[0] if len(bank_data) >= 84 else 64
+            if entry_meta_size not in (4, 24):
+                entry_meta_size = meta_len // max(1, entry_count)
+            if entry_meta_size < 16:
+                return results
+
+            # Optional entry names
+            names: list[str] = []
+            if name_len > 0 and entry_name_size > 0:
+                f.seek(name_off)
+                raw_names = f.read(name_len)
+                for i in range(entry_count):
+                    chunk = raw_names[i * entry_name_size : (i + 1) * entry_name_size]
+                    nm = chunk.split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip()
+                    names.append(nm or f"{xwb_path.stem}_{i:03d}")
+            else:
+                names = [f"{xwb_path.stem}_{i:03d}" for i in range(entry_count)]
+
+            f.seek(meta_off)
+            meta_raw = f.read(entry_count * entry_meta_size)
+            for i in range(entry_count):
+                base = i * entry_meta_size
+                if base + 16 > len(meta_raw):
+                    break
+                _flags_dur, fmt_bits, play_off, play_len = struct.unpack_from(f"{endian}IIII", meta_raw, base)
+                if play_len < 32 or play_len > 120_000_000:
+                    continue
+                f.seek(wave_off + play_off)
+                raw_wave = f.read(play_len)
+                if not raw_wave:
+                    continue
+                fmt_tag = fmt_bits & 0x3
+                channels = (fmt_bits >> 2) & 0x7
+                sample_rate = (fmt_bits >> 5) & 0x3FFFF
+                align = (fmt_bits >> 23) & 0xFF
+                bits16 = (fmt_bits >> 31) & 0x1
+                bps = 16 if bits16 else 8
+                channels = max(1, channels)
+                sample_rate = sample_rate if 4000 <= sample_rate <= 192000 else 44100
+
+                if fmt_tag == 0:  # PCM -> wrap in standard RIFF WAVE header
+                    byte_rate = sample_rate * channels * (bps // 8)
+                    block_align = channels * (bps // 8)
+                    wav_hdr = struct.pack(
+                        "<4sI4s4sIHHIIHH4sI",
+                        b"RIFF", 36 + len(raw_wave), b"WAVE",
+                        b"fmt ", 16, 1, channels, sample_rate, byte_rate, block_align, bps,
+                        b"data", len(raw_wave),
+                    )
+                    results.append((f"{names[i]}.wav", wav_hdr + raw_wave))
+                elif fmt_tag == 3:  # WMA / XWMA
+                    results.append((f"{names[i]}.xwma", raw_wave))
+                else:
+                    results.append((f"{names[i]}.xwm", raw_wave))
+    except Exception:
+        pass
+    return results
+
+
+def scan_mbundle_audio(mbundle_path: Path) -> list[tuple[str, bytes]]:
+    """
+    Extract embedded OGG/WAV/MP3 audio from Digital Eclipse .mbundle archives
+    (Street Fighter 30th Anniversary Collection, etc.) by streaming bplist/carving.
+    """
+    results: list[tuple[str, bytes]] = []
+    try:
+        # Fast direct OggS / RIFF WAVE carving on mbundles up to 600 MB
+        results.extend(carve_embedded_audio(mbundle_path, max_scan_mb=600))
+    except Exception:
+        pass
+    return results
+
+
+def scan_unity_bundle_audio(bundle_path: Path) -> list[tuple[str, bytes]]:
+    """
+    Scan Unity .bundle / .unity3d (UnityFS) decompressed streams for embedded
+    FMOD FSB5 banks, OggS, or RIFF WAVE audio.
+    """
+    results: list[tuple[str, bytes]] = []
+    if cae is None or not hasattr(cae, "_UNITY_BUNDLE_CACHE"):
+        return results
+    try:
+        if bundle_path.stat().st_size > 250_000_000:
+            return results
+        cached = cae._UNITY_BUNDLE_CACHE.get_full_bundle(bundle_path)
+        if not cached:
+            return results
+        blob = cached[0]
+        if not blob or len(blob) < 64:
+            return results
+        # Search for embedded FSB5 inside decompressed UnityFS stream
+        pos = 0
+        idx = 0
+        while True:
+            hit = blob.find(b"FSB5", pos)
+            if hit == -1:
+                break
+            sub = _extract_fsb5_streams(blob[hit : hit + min(len(blob) - hit, 64 * 1024 * 1024)], f"{bundle_path.stem}_{idx:02d}")
+            if sub:
+                results.extend(sub)
+                idx += 1
+            pos = hit + 4
+    except Exception:
+        pass
+    return results
+
+
 def convert_audio_file(src_path: Path, target_fmt: str, vgmstream: Path | None, ffmpeg: Path | None) -> Path | None:
     """
-    Convert game-specific audio (.wem, .fsb, .hca, .adx, .xwm) to standard .wav/.ogg/.mp3
+    Convert game-specific audio (.wem, .fsb, .hca, .adx, .xwm, .xwma) to standard .wav/.ogg/.mp3
     using vgmstream-cli or ffmpeg if installed on the system.
     """
     target_fmt = target_fmt.lower().lstrip(".")
@@ -1105,8 +1408,8 @@ def convert_audio_file(src_path: Path, target_fmt: str, vgmstream: Path | None, 
     if out_path == src_path:
         return src_path
 
-    # Prefer vgmstream-cli for game audio formats (.wem, .fsb, .hca, .adx)
-    if vgmstream and src_path.suffix.lower() in {".wem", ".fsb", ".hca", ".adx", ".xwm"}:
+    # Prefer vgmstream-cli for game audio formats (.wem, .fsb, .hca, .adx, .xwm, .xwma)
+    if vgmstream and src_path.suffix.lower() in {".wem", ".fsb", ".hca", ".adx", ".xwm", ".xwma"}:
         tmp_wav = src_path.with_suffix(".tmp_vgm.wav")
         try:
             res = subprocess.run(
@@ -1167,17 +1470,24 @@ def _is_power_of_two(v: int) -> bool:
 
 def classify_visual_asset(rel_name: str, img: Image.Image) -> str:
     """
-    Classify an extracted image as 'spritesheet' or 'artwork' using path/name
-    heuristics + dimensions & alpha transparency analysis.
+    Classify an extracted image as 'stage', 'spritesheet', or 'artwork' using
+    path/name heuristics + dimensions & alpha transparency analysis.
     """
     low = rel_name.lower().replace("\\", "/")
     w, h = img.size
 
-    # Explicit artwork wins for museum/artbook/gallery/portrait/background scans
+    # Explicit sprite viewer / animation frames win first
+    if any(k in low for k in ("sprite", "sheet", "atlas", "rani", "fighter", "frame_")):
+        return "spritesheet"
+
+    # Explicit Stage / Background / Skybox / 3D Stage Textures
+    if any(k in low for k in STAGE_KEYWORDS):
+        # Avoid misclassifying pure story portraits/artbook covers as stages
+        if not any(k in low for k in ("portrait", "artbook", "gallery", "museum", "cover", "logo")):
+            return "stage"
+
+    # Explicit artwork wins for museum/artbook/gallery/portrait scans
     if any(k in low for k in ARTWORK_KEYWORDS):
-        # Exception: explicit sprite viewer / sheet inside gallery
-        if "sprite" in low or "sheet" in low or "atlas" in low:
-            return "spritesheet"
         return "artwork"
 
     # Explicit spritesheet keywords
@@ -1188,26 +1498,194 @@ def classify_visual_asset(rel_name: str, img: Image.Image) -> str:
     if img.mode in ("RGBA", "LA") or "transparency" in img.info:
         try:
             rgba = img.convert("RGBA") if img.mode != "RGBA" else img
-            # Fast downsampled transparency ratio check
             sample = rgba.resize((min(128, w), min(128, h)), Image.Resampling.NEAREST)
             alpha = sample.getchannel("A")
             hist = alpha.histogram()
             total_px = sum(hist) or 1
             transparent_ratio = hist[0] / total_px
 
-            # Power-of-two texture atlas with transparent padding -> almost always a spritesheet
             if _is_power_of_two(w) and _is_power_of_two(h) and transparent_ratio >= 0.15:
                 return "spritesheet"
-            # Wide horizontal strip (animation frames) with transparency
             if (w >= h * 2.5 or h >= w * 2.5) and transparent_ratio >= 0.12:
                 return "spritesheet"
-            # Very high transparency (> 30%) on medium images -> sprite / HUD / effect sheet
             if transparent_ratio >= 0.30 and max(w, h) <= 2048:
                 return "spritesheet"
         except Exception:
             pass
 
     return "artwork"
+
+
+# ---------------------------------------------------------------------------
+# 3B. Sequenced Character Move Sprite Sheet Assembler (Spriters Resource Style)
+# ---------------------------------------------------------------------------
+
+_SEQ_FRAME_RE = re.compile(
+    r"^(.*?)[_\-\s]*(?:frame[_\-\s]*)?(\d{1,5})$",
+    flags=re.IGNORECASE,
+)
+
+
+def _split_sequence_stem(stem: str) -> tuple[str, int] | None:
+    """
+    Parse a frame filename stem into (sequence_key, frame_number).
+    Examples:
+      'data_chr_aka_2l_001'     -> ('data_chr_aka_2l', 1)
+      'sel_nic_cul_frame_0004'  -> ('sel_nic_cul', 4)
+      'ryu_hadouken_03'         -> ('ryu_hadouken', 3)
+    """
+    m = _SEQ_FRAME_RE.match(stem.strip())
+    if not m:
+        return None
+    prefix = m.group(1).strip(" _-")
+    if not prefix:
+        return None
+    try:
+        idx = int(m.group(2))
+    except ValueError:
+        return None
+    return prefix, idx
+
+
+def assemble_sequenced_spritesheets(
+    sprite_root: Path,
+    *,
+    keep_individual_frames: bool = False,
+    max_sheet_width: int = 4096,
+    max_frames_per_sheet: int = 120,
+    pad: int = 4,
+    log_cb: Callable[[str], None] = print,
+    cancel_event: threading.Event | None = None,
+) -> int:
+    """
+    Group extracted sequential animation/move frames into clean, bottom-center
+    aligned transparent PNG sprite sheets (The Spriters Resource style) ready
+    for Aseprite, Photoshop, and Sprite & Anatomy Studio.
+
+    - Moves with <= 12 frames become a crisp 1-row horizontal strip.
+    - Larger character dumps wrap cleanly into rows (capped at <= 4096px wide)
+      and split into numbered parts if > 120 frames.
+    - Returns the number of sequenced sprite sheets created.
+    """
+    if not sprite_root.is_dir():
+        return 0
+
+    sheets_built = 0
+    # Process each subfolder under Spritesheets/ independently
+    folders = [sprite_root] + [p for p in sorted(sprite_root.rglob("*")) if p.is_dir() and p.name.lower() != "frames"]
+
+    for folder in folders:
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        pngs = [
+            p for p in sorted(folder.iterdir())
+            if p.is_file() and p.suffix.lower() == ".png" and not p.stem.lower().endswith("_sheet")
+        ]
+        if len(pngs) < 2:
+            continue
+
+        groups: dict[str, list[tuple[int, Path]]] = {}
+        for p in pngs:
+            parsed = _split_sequence_stem(p.stem)
+            if parsed is None:
+                continue
+            seq_key, frame_num = parsed
+            groups.setdefault(seq_key, []).append((frame_num, p))
+
+        for seq_key, items in sorted(groups.items()):
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            if len(items) < 2:
+                continue
+            items.sort(key=lambda t: (t[0], t[1].name.lower()))
+
+            # Split huge character dumps into manageable parts
+            total_parts = (len(items) + max_frames_per_sheet - 1) // max_frames_per_sheet
+            for part_idx in range(total_parts):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                chunk = items[part_idx * max_frames_per_sheet : (part_idx + 1) * max_frames_per_sheet]
+
+                # Load & tight-crop transparent borders while preserving baseline alignment
+                frames_rgba: list[Image.Image] = []
+                frame_paths_used: list[Path] = []
+                max_w = 0
+                max_h = 0
+                try:
+                    for _fnum, fp in chunk:
+                        try:
+                            with Image.open(fp) as im:
+                                rgba = im.convert("RGBA")
+                                bbox = rgba.getbbox()
+                                if bbox:
+                                    rgba = rgba.crop(bbox)
+                                frames_rgba.append(rgba)
+                                frame_paths_used.append(fp)
+                                if rgba.width > max_w:
+                                    max_w = rgba.width
+                                if rgba.height > max_h:
+                                    max_h = rgba.height
+                        except Exception:
+                            continue
+
+                    if len(frames_rgba) < 2 or max_w == 0 or max_h == 0:
+                        continue
+
+                    cell_w = max_w + pad * 2
+                    cell_h = max_h + pad * 2
+
+                    # <= 12 frames: single horizontal move strip (classic fighting game move sheet!)
+                    if len(frames_rgba) <= 12 and (len(frames_rgba) * cell_w) <= max_sheet_width:
+                        cols = len(frames_rgba)
+                    else:
+                        cols = max(1, min(10, max_sheet_width // max(1, cell_w)))
+                    rows = (len(frames_rgba) + cols - 1) // cols
+
+                    sheet_w = cols * cell_w
+                    sheet_h = rows * cell_h
+                    sheet = Image.new("RGBA", (sheet_w, sheet_h), (0, 0, 0, 0))
+                    try:
+                        for i, fr in enumerate(frames_rgba):
+                            r = i // cols
+                            c = i % cols
+                            # Bottom-center align inside the uniform cell so character feet stay level
+                            x = c * cell_w + (cell_w - fr.width) // 2
+                            y = r * cell_h + (cell_h - pad - fr.height)
+                            sheet.paste(fr, (x, y), fr)
+
+                        part_suffix = f"_part{part_idx + 1:02d}" if total_parts > 1 else ""
+                        out_name = f"{sanitize_filename(seq_key)}{part_suffix}_sheet.png"
+                        out_path = folder / out_name
+                        sheet.save(out_path, format="PNG")
+                        sheets_built += 1
+                    finally:
+                        sheet.close()
+
+                    # Clean up or archive individual raw frames
+                    if keep_individual_frames:
+                        frames_sub = folder / "Frames" / sanitize_filename(seq_key)
+                        frames_sub.mkdir(parents=True, exist_ok=True)
+                        for fp in frame_paths_used:
+                            try:
+                                shutil.move(str(fp), str(frames_sub / fp.name))
+                            except Exception:
+                                pass
+                    else:
+                        for fp in frame_paths_used:
+                            try:
+                                fp.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                finally:
+                    for fr in frames_rgba:
+                        try:
+                            fr.close()
+                        except Exception:
+                            pass
+
+    if sheets_built > 0:
+        log_cb(f"  [+] Assembled {sheets_built} sequenced move/character sprite sheet(s) in {sprite_root.name}/")
+    return sheets_built
 
 
 # ---------------------------------------------------------------------------
@@ -1221,7 +1699,9 @@ class RipStats:
     music_count: int = 0
     sfx_count: int = 0
     artwork_count: int = 0
+    stage_count: int = 0
     spritesheet_count: int = 0
+    sequenced_sheets_built: int = 0
     converted_audio_count: int = 0
     duplicates_skipped: int = 0
     errors: int = 0
@@ -1236,9 +1716,13 @@ def rip_game_assets(
     want_music: bool = True,
     want_artwork: bool = True,
     want_sprites: bool = True,
+    want_stages: bool = True,
+    stitch_spritesheets: bool = True,
+    keep_individual_frames: bool = False,
     include_sfx: bool = False,
     convert_audio_fmt: str = "",
     make_pdf: bool = False,
+    overwrite: bool = False,
     min_image_size: int = 48,
     dry_run: bool = False,
     log_cb: Callable[[str], None] = print,
@@ -1246,8 +1730,9 @@ def rip_game_assets(
     cancel_event: threading.Event | None = None,
 ) -> RipStats:
     """
-    Extract Music, Artwork, and/or Spritesheets from any Steam game directory
-    into a clean, deduplicated output folder. Strictly read-only on game files.
+    Extract Music, Artwork, Stages, and Sequenced Move Sprite Sheets from any
+    Steam game directory into a clean, deduplicated output folder.
+    Strictly read-only on game files.
     """
     t0 = time.time()
     safe_game = sanitize_filename(game.name)
@@ -1255,11 +1740,13 @@ def rip_game_assets(
     music_dir = out_dir / "Music"
     sfx_dir = out_dir / "Music" / "SFX"
     art_dir = out_dir / "Artwork"
+    stage_dir = out_dir / "Stages"
     sprite_dir = out_dir / "Spritesheets"
 
     stats = RipStats(game_name=game.name, output_dir=out_dir)
     seen_audio_hashes: set[str] = set()
     seen_image_hashes: set[str] = set()
+    want_any_visual = want_artwork or want_sprites or want_stages
 
     def _is_cancelled() -> bool:
         return bool(cancel_event is not None and cancel_event.is_set())
@@ -1283,6 +1770,8 @@ def rip_game_assets(
     log_cb(f"Output : {out_dir}")
     if game.engines:
         log_cb(f"Engines: {', '.join(game.engines)}")
+    if game.access_note:
+        log_cb(f"Access : {game.access_status} — {game.access_note}")
     if dry_run:
         log_cb("[DRY RUN] Scanning only — no files will be written.")
 
@@ -1315,7 +1804,7 @@ def rip_game_assets(
         dest = unique_dest_path(target_folder, fname)
         dest.write_bytes(payload)
 
-        if convert_audio_fmt and ext in {".wem", ".fsb", ".hca", ".adx", ".xwm"}:
+        if convert_audio_fmt and ext in {".wem", ".fsb", ".hca", ".adx", ".xwm", ".xwma"}:
             conv = convert_audio_file(dest, convert_audio_fmt, vgmstream, ffmpeg)
             if conv and conv != dest:
                 stats.converted_audio_count += 1
@@ -1326,6 +1815,8 @@ def rip_game_assets(
             return
         kind = force_kind or classify_visual_asset(rel_hint, im)
         if kind == "artwork" and not want_artwork:
+            return
+        if kind == "stage" and not want_stages:
             return
         if kind == "spritesheet" and not want_sprites:
             return
@@ -1344,6 +1835,9 @@ def rip_game_assets(
         if kind == "artwork":
             stats.artwork_count += 1
             base_out = art_dir / sanitize_filename(subfolder) if subfolder else art_dir
+        elif kind == "stage":
+            stats.stage_count += 1
+            base_out = stage_dir / sanitize_filename(subfolder) if subfolder else stage_dir
         else:
             stats.spritesheet_count += 1
             base_out = sprite_dir / sanitize_filename(subfolder) if subfolder else sprite_dir
@@ -1352,7 +1846,8 @@ def rip_game_assets(
             return
 
         fname = f"{sanitize_filename(Path(rel_hint).stem)}.png"
-        dest = unique_dest_path(base_out, fname)
+        base_out.mkdir(parents=True, exist_ok=True)
+        dest = (base_out / fname) if overwrite else unique_dest_path(base_out, fname)
         im.save(dest, format="PNG")
 
     # ------------------------------------------------------------------
@@ -1435,6 +1930,15 @@ def rip_game_assets(
                 elif ext == ".arc":
                     for nm, payload in scan_capcom_arc_audio(fp):
                         _save_audio_bytes(f"{rel}/{nm}", payload)
+                elif ext == ".xwb":
+                    for nm, payload in scan_xact_xwb(fp):
+                        _save_audio_bytes(f"{rel}/{nm}", payload)
+                elif ext == ".mbundle":
+                    for nm, payload in scan_mbundle_audio(fp):
+                        _save_audio_bytes(f"{rel}/{nm}", payload)
+                elif ext in (".bundle", ".unity3d"):
+                    for nm, payload in scan_unity_bundle_audio(fp):
+                        _save_audio_bytes(f"{rel}/{nm}", payload)
                 elif ext in (".zip", ".apk"):
                     try:
                         with zipfile.ZipFile(fp, "r") as zf:
@@ -1450,8 +1954,13 @@ def rip_game_assets(
                         with py7zr.SevenZipFile(fp, mode="r") as sz:
                             wanted = [n for n in sz.getnames() if Path(n).suffix.lower() in LOOSE_AUDIO_EXTS]
                             if wanted:
-                                for nm, bio in sz.read(targets=wanted).items():
-                                    _save_audio_bytes(f"{rel}/{nm}", bio.read())
+                                with tempfile.TemporaryDirectory() as td:
+                                    sz.extract(path=td, targets=wanted)
+                                    td_p = Path(td)
+                                    for nm in wanted:
+                                        ep = td_p / nm
+                                        if ep.is_file():
+                                            _save_audio_bytes(f"{rel}/{nm}", ep.read_bytes())
                     except Exception:
                         pass
                 elif ext in (".win", ".pak", ".dat", ".bin"):
@@ -1463,8 +1972,8 @@ def rip_game_assets(
             if ext == ".rpa":
                 renpy_rpa_files.append(fp)
 
-            # 3. Loose raster images
-            if (want_artwork or want_sprites) and ext in LOOSE_IMAGE_EXTS:
+            # 3. Loose raster images & extensionless PNG/JPG/OGG/WAV sniffing (e.g. CHAOS CODE)
+            if want_any_visual and ext in LOOSE_IMAGE_EXTS:
                 try:
                     handled_image_files.add(str(fp.resolve()).lower())
                     if ext == ".dds" and cae is not None:
@@ -1479,6 +1988,30 @@ def rip_game_assets(
                             _save_pil_image(rel, im, subfolder=fp.parent.name)
                 except Exception:
                     stats.errors += 1
+            elif ext == "" and fp.is_file():
+                try:
+                    sz = fp.stat().st_size
+                    if 64 <= sz <= 80_000_000:
+                        with open(fp, "rb") as mf:
+                            hdr = mf.read(12)
+                        if want_any_visual and (
+                            hdr.startswith(b"\x89PNG\r\n\x1a\n")
+                            or hdr.startswith(b"\xff\xd8\xff")
+                            or (hdr[:4] == b"RIFF" and hdr[8:12] == b"WEBP")
+                        ):
+                            handled_image_files.add(str(fp.resolve()).lower())
+                            with Image.open(fp) as im:
+                                im.load()
+                                _save_pil_image(rel, im, subfolder=fp.parent.name)
+                        elif want_music and (
+                            hdr.startswith(b"OggS")
+                            or (hdr[:4] == b"RIFF" and hdr[8:12] == b"WAVE")
+                            or hdr.startswith(b"fLaC")
+                            or hdr.startswith(b"ID3")
+                        ):
+                            _save_audio_bytes(rel, fp.read_bytes())
+                except Exception:
+                    pass
 
     # Process Ren'Py .rpa archives
     for rpa in renpy_rpa_files:
@@ -1491,7 +2024,7 @@ def rip_game_assets(
                 if _is_cancelled():
                     break
                 _save_audio_bytes(f"{rpa.stem}/{nm}", payload)
-        if want_artwork or want_sprites:
+        if want_any_visual:
             for nm, payload in img_items:
                 if _is_cancelled():
                     break
@@ -1504,9 +2037,9 @@ def rip_game_assets(
                     stats.errors += 1
 
     # ------------------------------------------------------------------
-    # PHASE C: Multi-Engine Artwork & Spritesheet Extraction (via capcom_arc_extractor)
+    # PHASE C: Multi-Engine Artwork, Stage & Spritesheet Extraction (via capcom_arc_extractor)
     # ------------------------------------------------------------------
-    if (want_artwork or want_sprites) and cae is not None and not _is_cancelled():
+    if want_any_visual and cae is not None and not _is_cancelled():
         _report(55, 100, "Scanning multi-engine texture & sprite archives...")
         log_cb("  [+] Running multi-engine texture/sprite scanner (Unity, Capcom ARC, Digital Eclipse, Saizensen, Godot, DDS, Signature Carver)...")
         try:
@@ -1555,6 +2088,18 @@ def rip_game_assets(
             stats.errors += 1
 
     # ------------------------------------------------------------------
+    # PHASE C2: Assemble Sequenced Move Sprite Sheets (Spriters Resource Style)
+    # ------------------------------------------------------------------
+    if stitch_spritesheets and want_sprites and not dry_run and not _is_cancelled() and stats.spritesheet_count >= 2:
+        _report(88, 100, "Stitching sequenced character move sprite sheets...")
+        stats.sequenced_sheets_built = assemble_sequenced_spritesheets(
+            sprite_dir,
+            keep_individual_frames=keep_individual_frames,
+            log_cb=log_cb,
+            cancel_event=cancel_event,
+        )
+
+    # ------------------------------------------------------------------
     # PHASE D: Optional 300 DPI Artbook PDF & Manifest Summary
     # ------------------------------------------------------------------
     if make_pdf and want_artwork and not dry_run and not _is_cancelled() and stats.artwork_count > 0 and folder_to_pdf is not None:
@@ -1566,9 +2111,13 @@ def rip_game_assets(
             art_folders = [art_dir] + [p for p in sorted(art_dir.rglob("*")) if p.is_dir()]
             art_folders = [f for f in art_folders if any(x.is_file() and x.suffix.lower() == ".png" for x in f.iterdir())]
             if len(art_folders) == 1:
-                folder_to_pdf.convert_folder_to_pdf(art_folders[0], pdf_out)
+                built = folder_to_pdf.convert_folder_to_pdf(art_folders[0], output_dir=out_dir, overwrite=True)
+                if built and built.is_file() and built != pdf_out:
+                    if pdf_out.exists():
+                        pdf_out.unlink(missing_ok=True)
+                    built.replace(pdf_out)
             elif len(art_folders) > 1:
-                folder_to_pdf.convert_multiple_folders_to_single_pdf(art_folders, pdf_out)
+                folder_to_pdf.convert_multiple_folders_to_single_pdf(art_folders, pdf_out, overwrite=True)
             if pdf_out.is_file():
                 stats.pdf_path = pdf_out
         except Exception as exc:
@@ -1576,17 +2125,21 @@ def rip_game_assets(
 
     stats.elapsed_sec = time.time() - t0
 
-    if not dry_run and (stats.music_count + stats.sfx_count + stats.artwork_count + stats.spritesheet_count) > 0:
+    if not dry_run and (stats.music_count + stats.sfx_count + stats.artwork_count + stats.stage_count + stats.spritesheet_count) > 0:
         out_dir.mkdir(parents=True, exist_ok=True)
         manifest = {
             "game_name": game.name,
             "app_id": game.app_id,
             "install_dir": str(game.install_dir),
             "engines": game.engines,
+            "access_status": game.access_status,
+            "access_note": game.access_note,
             "music_count": stats.music_count,
             "sfx_count": stats.sfx_count,
             "artwork_count": stats.artwork_count,
+            "stage_count": stats.stage_count,
             "spritesheet_count": stats.spritesheet_count,
+            "sequenced_sheets_built": stats.sequenced_sheets_built,
             "converted_audio_count": stats.converted_audio_count,
             "duplicates_skipped": stats.duplicates_skipped,
             "elapsed_sec": round(stats.elapsed_sec, 2),
@@ -1598,14 +2151,16 @@ def rip_game_assets(
 
     if _is_cancelled():
         log_cb("  [Cancelled] Extraction stopped by user.")
-    _report(100, 100, f"Finished {game.name} ({stats.music_count} music, {stats.artwork_count} art, {stats.spritesheet_count} sprites)")
+    _report(100, 100, f"Finished {game.name} ({stats.music_count} music, {stats.artwork_count} art, {stats.stage_count} stages, {stats.spritesheet_count} sprites)")
     log_cb(
         f"=== Done in {stats.elapsed_sec:.1f}s ===\n"
         f"  Music        : {stats.music_count}"
         + (f" (+{stats.sfx_count} SFX)" if include_sfx else "")
         + (f" | Converted: {stats.converted_audio_count}" if stats.converted_audio_count else "")
         + f"\n  Artwork      : {stats.artwork_count}"
+        + f"\n  Stages / BGs : {stats.stage_count}"
         + f"\n  Spritesheets : {stats.spritesheet_count}"
+        + (f" ({stats.sequenced_sheets_built} stitched move sheet(s))" if stats.sequenced_sheets_built else "")
         + f"\n  Deduplicated : {stats.duplicates_skipped}"
         + (f"\n  Artbook PDF  : {stats.pdf_path}" if stats.pdf_path else "")
         + f"\n  Output Folder: {out_dir}\n"
@@ -1619,9 +2174,9 @@ def rip_game_assets(
 
 class SteamLibraryRipperPanel:
     """
-    Universal Steam Library Asset Ripper GUI (Music, Artwork & Spritesheets).
-    Supports both embedded Tab mode inside gui.py (container=...) and standalone
-    pop-out window mode (container=None).
+    Universal Steam Library Asset Ripper GUI (Music, Artwork, Stages & Sequenced Move Spritesheets).
+    Mirrors the clean 3-section layout of the Arc Downloader (CapcomArcExtractorWindow) with
+    live Game Access & Asset Diagnostics explaining why each game is full-access or encrypted.
     """
 
     def __init__(
@@ -1648,6 +2203,8 @@ class SteamLibraryRipperPanel:
         self.is_running = False
         self.is_scanning = False
         self.cancel_event = threading.Event()
+        self.last_pdf_path: Path | None = None
+        self.last_out_dir: Path | None = None
 
         if self.embedded:
             self.top = ttk.Frame(container)
@@ -1655,26 +2212,36 @@ class SteamLibraryRipperPanel:
             self._owns_root = False
         elif parent_app is not None and hasattr(parent_app, "root"):
             self.top = tk.Toplevel(parent_app.root)
-            self.top.title("Universal Steam Library Ripper — Music, Artwork & Spritesheets")
-            self.top.geometry("1160x760")
-            self.top.minsize(920, 620)
+            self.top.title("Universal Steam Library Ripper — Music, Artwork, Stages & Sequenced Spritesheets")
+            self.top.geometry("1260x770")
+            self.top.minsize(980, 620)
             self._owns_root = False
         else:
             self.top = tk.Tk()
-            self.top.title("Universal Steam Library Ripper — Music, Artwork & Spritesheets")
-            self.top.geometry("1160x760")
-            self.top.minsize(920, 620)
+            self.top.title("Universal Steam Library Ripper — Music, Artwork, Stages & Sequenced Spritesheets")
+            self.top.geometry("1260x770")
+            self.top.minsize(980, 620)
             self._owns_root = True
 
-        # State variables
+        # Filter & Selection variables (Arc Downloader style)
         self.search_var = tk.StringVar(value="")
+        self.hide_leftovers_var = tk.BooleanVar(value=True)
+        self.full_access_only_var = tk.BooleanVar(value=False)
+
+        # Asset & Download Options (Arc Downloader style)
         self.want_music_var = tk.BooleanVar(value=True)
         self.want_art_var = tk.BooleanVar(value=True)
         self.want_sprites_var = tk.BooleanVar(value=True)
+        self.want_stages_var = tk.BooleanVar(value=True)
+        self.stitch_sprites_var = tk.BooleanVar(value=True)
+        self.keep_frames_var = tk.BooleanVar(value=False)
         self.include_sfx_var = tk.BooleanVar(value=False)
-        self.make_pdf_var = tk.BooleanVar(value=False)
+
+        self.export_mode_var = tk.StringVar(value="files_only")  # files_only | both | pdf_only
+        self.overwrite_var = tk.BooleanVar(value=False)
         self.convert_audio_var = tk.StringVar(value="Original")
         self.min_size_var = tk.IntVar(value=48)
+
         default_out = DEFAULT_OUTPUT_ROOT
         if parent_app is not None and hasattr(parent_app, "current_dir"):
             try:
@@ -1683,6 +2250,7 @@ class SteamLibraryRipperPanel:
                 pass
         self.output_dir_var = tk.StringVar(value=str(default_out))
         self.status_var = tk.StringVar(value="Ready — scanning your Steam libraries...")
+        self.pct_var = tk.StringVar(value="0%")
         self.progress_var = tk.DoubleVar(value=0.0)
 
         self._build_ui()
@@ -1694,141 +2262,237 @@ class SteamLibraryRipperPanel:
         tk = self.tk
         ttk = self.ttk
 
-        outer = ttk.Frame(self.top, padding="8")
+        outer = ttk.Frame(self.top, padding="10")
         outer.pack(fill=tk.BOTH, expand=True)
 
-        # 1. Top Toolbar
+        # ==========================================================
+        # 1. TOP SOURCE & FILTER BAR (Arc Downloader Style)
+        # ==========================================================
         top_bar = ttk.LabelFrame(
             outer,
-            text=" 1. Installed Steam Library (All Drives — Music, Artwork & Spritesheets) ",
-            padding="6",
+            text=" 1. Select Installed Steam Game(s) or Browse Game Folder (Music • Artwork • Stages • Sequenced Move Spritesheets) ",
+            padding="8",
         )
-        top_bar.pack(fill=tk.X, pady=(0, 6))
+        top_bar.pack(fill=tk.X, pady=(0, 8))
 
         row1 = ttk.Frame(top_bar)
-        row1.pack(fill=tk.X, pady=(0, 4))
+        row1.pack(fill=tk.X, pady=(0, 6))
 
-        ttk.Label(row1, text="Filter Games:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 6))
-        search_entry = ttk.Entry(row1, textvariable=self.search_var, width=32)
+        ttk.Label(row1, text="Filter Steam Games:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 6))
+        search_entry = ttk.Entry(row1, textvariable=self.search_var, width=36)
         search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
         self.search_var.trace_add("write", lambda *_: self._populate_tree())
 
-        self.rescan_btn = ttk.Button(row1, text="🔄 Rescan Steam Library", style="Action.TButton", command=self.refresh_steam_library)
-        self.rescan_btn.pack(side=tk.LEFT, padx=3)
-        ttk.Button(row1, text="📂 Add Any Game Folder...", command=self._add_custom_folder).pack(side=tk.LEFT, padx=3)
+        ttk.Button(row1, text="📂 Browse Game Folder...", command=self._add_custom_folder).pack(side=tk.LEFT, padx=3)
         ttk.Button(row1, text="🔍 Inspect in Live Gallery Viewer", command=self._inspect_selected_in_gallery).pack(side=tk.LEFT, padx=3)
+        self.rescan_btn = ttk.Button(row1, text="🔄 Rescan", style="Action.TButton", command=self.refresh_steam_library)
+        self.rescan_btn.pack(side=tk.LEFT, padx=(4, 0))
 
         row2 = ttk.Frame(top_bar)
         row2.pack(fill=tk.X)
-        ttk.Button(row2, text="☑ Select All", command=self._select_all).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(row2, text="☐ Deselect All", command=self._deselect_all).pack(side=tk.LEFT, padx=3)
+        ttk.Checkbutton(
+            row2,
+            text="🧹 Hide Uninstalled / Leftover Steam Folders (Recommended)",
+            variable=self.hide_leftovers_var,
+            command=self._populate_tree,
+        ).pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Checkbutton(
+            row2,
+            text="✅ Full / Rippable Games Only (Hide Encrypted .pk / UE5 .ucas)",
+            variable=self.full_access_only_var,
+            command=self._populate_tree,
+        ).pack(side=tk.LEFT, padx=(0, 14))
+
         self.count_lbl = ttk.Label(row2, text="0 games detected • 0 selected", font=("Segoe UI", 9, "bold"))
         self.count_lbl.pack(side=tk.RIGHT, padx=4)
 
-        # 2. Middle Split: Steam Games List (Top) + Options & Log (Bottom)
-        paned = ttk.PanedWindow(outer, orient=tk.VERTICAL)
-        paned.pack(fill=tk.BOTH, expand=True, pady=(0, 6))
+        # ==========================================================
+        # 2. MIDDLE SPLIT: GAMES LIST (LEFT) + INSPECTOR & OPTIONS (RIGHT)
+        # ==========================================================
+        paned = ttk.PanedWindow(outer, orient=tk.HORIZONTAL)
+        paned.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
 
-        # Games Treeview
-        list_frame = ttk.Frame(paned)
-        paned.add(list_frame, weight=3)
+        # --- LEFT PANE: Discovered Steam Games ---
+        left_frame = ttk.LabelFrame(paned, text=" 2. Discovered Steam Games & Asset Access ", padding="6")
+        paned.add(left_frame, weight=3)
 
-        cols = ("check", "name", "appid", "size", "engines", "extras", "path")
-        self.tree = ttk.Treeview(list_frame, columns=cols, show="headings", selectmode="extended")
+        sel_bar = ttk.Frame(left_frame)
+        sel_bar.pack(fill=tk.X, pady=(0, 5))
+        ttk.Button(sel_bar, text="☑ Select Full-Access", command=self._select_full_access).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(sel_bar, text="☑ Select All", command=self._select_all).pack(side=tk.LEFT, padx=3)
+        ttk.Button(sel_bar, text="☐ Deselect All", command=self._deselect_all).pack(side=tk.LEFT, padx=3)
+        self.selection_summary_lbl = ttk.Label(sel_bar, text="0 selected", font=("Segoe UI", 9, "bold"))
+        self.selection_summary_lbl.pack(side=tk.RIGHT, padx=4)
+
+        cols = ("check", "name", "access", "engines", "size")
+        tree_wrap = ttk.Frame(left_frame)
+        tree_wrap.pack(fill=tk.BOTH, expand=True)
+
+        self.tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", selectmode="extended")
         self.tree.heading("check", text="Rip")
         self.tree.heading("name", text="Steam Game Title")
-        self.tree.heading("appid", text="AppID")
-        self.tree.heading("size", text="Size")
+        self.tree.heading("access", text="Access Status")
         self.tree.heading("engines", text="Detected Engines / Formats")
-        self.tree.heading("extras", text="Steam Extras")
-        self.tree.heading("path", text="Install Folder")
+        self.tree.heading("size", text="Size")
 
         self.tree.column("check", width=46, anchor=tk.CENTER, stretch=False)
-        self.tree.column("name", width=270, anchor=tk.W)
-        self.tree.column("appid", width=78, anchor=tk.CENTER, stretch=False)
-        self.tree.column("size", width=84, anchor=tk.E, stretch=False)
-        self.tree.column("engines", width=210, anchor=tk.W)
-        self.tree.column("extras", width=110, anchor=tk.CENTER, stretch=False)
-        self.tree.column("path", width=280, anchor=tk.W)
+        self.tree.column("name", width=240, anchor=tk.W)
+        self.tree.column("access", width=185, anchor=tk.W)
+        self.tree.column("engines", width=165, anchor=tk.W)
+        self.tree.column("size", width=76, anchor=tk.E, stretch=False)
 
-        t_scroll_y = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.tree.yview)
+        t_scroll_y = ttk.Scrollbar(tree_wrap, orient=tk.VERTICAL, command=self.tree.yview)
         self.tree.configure(yscrollcommand=t_scroll_y.set)
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         t_scroll_y.pack(side=tk.RIGHT, fill=tk.Y)
 
         self.tree.bind("<Button-1>", self._on_tree_click)
         self.tree.bind("<space>", self._on_tree_space)
+        self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
         self.tree.bind("<Double-1>", lambda _e: self._inspect_selected_in_gallery())
 
-        # Bottom Controls + Live Extraction Log
-        bottom_pane = ttk.Frame(paned)
-        paned.add(bottom_pane, weight=2)
+        # --- RIGHT PANE: Game Access Inspector + Download & Export Options ---
+        right_frame = ttk.Frame(paned)
+        paned.add(right_frame, weight=2)
 
-        opts_frame = ttk.LabelFrame(bottom_pane, text=" 2. Extraction Options & Output ", padding="6")
-        opts_frame.pack(fill=tk.X, pady=(0, 6))
+        insp_box = ttk.LabelFrame(right_frame, text=" Game Asset Access & Live Extraction Log ", padding="6")
+        insp_box.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
 
-        opt_row1 = ttk.Frame(opts_frame)
-        opt_row1.pack(fill=tk.X, pady=(0, 5))
-        ttk.Checkbutton(opt_row1, text="🎵 Music & OSTs", variable=self.want_music_var).pack(side=tk.LEFT, padx=(0, 12))
-        ttk.Checkbutton(opt_row1, text="🎨 Artwork & Library Art", variable=self.want_art_var).pack(side=tk.LEFT, padx=(0, 12))
-        ttk.Checkbutton(opt_row1, text="👾 Spritesheets & Atlases", variable=self.want_sprites_var).pack(side=tk.LEFT, padx=(0, 12))
-        ttk.Checkbutton(opt_row1, text="🔊 Include Short SFX", variable=self.include_sfx_var).pack(side=tk.LEFT, padx=(0, 12))
-        ttk.Checkbutton(opt_row1, text="📚 Build 300 DPI Artbook PDF", variable=self.make_pdf_var).pack(side=tk.LEFT, padx=(0, 12))
+        self.insp_title_lbl = ttk.Label(insp_box, text="Click any Steam game to see what can be ripped", font=("Segoe UI", 10, "bold"))
+        self.insp_title_lbl.pack(anchor=tk.W, pady=(0, 2))
 
-        opt_row2 = ttk.Frame(opts_frame)
-        opt_row2.pack(fill=tk.X)
-        ttk.Label(opt_row2, text="Output Folder:").pack(side=tk.LEFT, padx=(0, 5))
-        ttk.Entry(opt_row2, textvariable=self.output_dir_var, width=44).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
-        ttk.Button(opt_row2, text="Browse...", command=self._browse_output_dir).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(opt_row2, text="📂 Open Output", command=self._open_output_dir).pack(side=tk.LEFT, padx=(0, 10))
-
-        ttk.Label(opt_row2, text="Audio Convert:").pack(side=tk.LEFT, padx=(0, 4))
-        conv_cb = ttk.Combobox(
-            opt_row2,
-            textvariable=self.convert_audio_var,
-            values=["Original", "wav", "ogg", "mp3"],
-            state="readonly",
-            width=9,
+        self.insp_detail_lbl = ttk.Label(
+            insp_box,
+            text="Shows whether Music, Sequenced Move Sprites, Stages, and Artwork are directly accessible — or if the game uses an encrypted container.",
+            wraplength=440,
+            justify=tk.LEFT,
+            font=("Segoe UI", 8),
         )
-        conv_cb.pack(side=tk.LEFT, padx=(0, 10))
+        self.insp_detail_lbl.pack(fill=tk.X, pady=(0, 5))
 
-        ttk.Label(opt_row2, text="Min px:").pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Spinbox(opt_row2, from_=8, to=1024, increment=16, textvariable=self.min_size_var, width=5).pack(side=tk.LEFT)
+        insp_btns = ttk.Frame(insp_box)
+        insp_btns.pack(fill=tk.X, pady=(0, 5))
+        ttk.Button(insp_btns, text="🔍 Open in Live Gallery", command=self._inspect_selected_in_gallery).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(insp_btns, text="📂 Open Game Folder", command=self._open_selected_game_dir).pack(side=tk.LEFT, padx=2)
 
-        # Action Bar + Progress
-        act_row = ttk.Frame(bottom_pane)
-        act_row.pack(fill=tk.X, pady=(0, 5))
-
-        self.rip_btn = ttk.Button(
-            act_row,
-            text="▶ Rip Selected Steam Game(s)",
-            style="Primary.TButton",
-            command=self._start_rip,
-        )
-        self.rip_btn.pack(side=tk.LEFT, padx=(0, 6))
-
-        self.stop_btn = ttk.Button(
-            act_row,
-            text="⏹ Stop",
-            style="Danger.TButton",
-            command=self._stop_rip,
-            state=tk.DISABLED,
-        )
-        self.stop_btn.pack(side=tk.LEFT, padx=(0, 10))
-
-        self.progress_bar = ttk.Progressbar(act_row, variable=self.progress_var, maximum=100, mode="determinate", length=220)
-        self.progress_bar.pack(side=tk.LEFT, padx=(0, 10))
-
-        ttk.Label(act_row, textvariable=self.status_var, font=("Segoe UI", 9)).pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-        # Live Log Console
-        log_wrap = ttk.Frame(bottom_pane)
+        log_wrap = ttk.Frame(insp_box)
         log_wrap.pack(fill=tk.BOTH, expand=True)
-        self.log_text = tk.Text(log_wrap, height=7, wrap=tk.WORD, font=("Consolas", 9), relief=tk.FLAT, padx=6, pady=4)
+        self.log_text = tk.Text(log_wrap, height=8, wrap=tk.WORD, font=("Consolas", 8), relief=tk.FLAT, padx=6, pady=4)
         l_scroll = ttk.Scrollbar(log_wrap, orient=tk.VERTICAL, command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=l_scroll.set)
         self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         l_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        # --- SECTION 3: Download & Export Options (Arc Downloader Style) ---
+        exp_box = ttk.LabelFrame(right_frame, text=" 3. Download & Export Options ", padding="8")
+        exp_box.pack(fill=tk.X)
+
+        out_row = ttk.Frame(exp_box)
+        out_row.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(out_row, text="Output Folder:").pack(side=tk.LEFT, padx=(0, 5))
+        ttk.Entry(out_row, textvariable=self.output_dir_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Button(out_row, text="Browse...", command=self._browse_output_dir).pack(side=tk.LEFT, padx=2)
+        ttk.Button(out_row, text="📂 Open", command=self._open_output_dir).pack(side=tk.LEFT, padx=(2, 0))
+
+        ttk.Label(exp_box, text="What to Extract:", font=("Segoe UI", 9, "bold")).pack(anchor=tk.W)
+        cat_row1 = ttk.Frame(exp_box)
+        cat_row1.pack(fill=tk.X, pady=(2, 2))
+        ttk.Checkbutton(cat_row1, text="🎵 Music & OSTs", variable=self.want_music_var).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Checkbutton(cat_row1, text="👾 Character Spritesheets", variable=self.want_sprites_var).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Checkbutton(cat_row1, text="🏞️ Stages & BGs", variable=self.want_stages_var).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Checkbutton(cat_row1, text="🎨 Artwork", variable=self.want_art_var).pack(side=tk.LEFT)
+
+        cat_row2 = ttk.Frame(exp_box)
+        cat_row2.pack(fill=tk.X, pady=(0, 6))
+        ttk.Checkbutton(cat_row2, text="🧩 Stitch Sequenced Move Sheets", variable=self.stitch_sprites_var).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Checkbutton(cat_row2, text="📄 Keep Raw Frames", variable=self.keep_frames_var).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Checkbutton(cat_row2, text="🔊 Short SFX", variable=self.include_sfx_var).pack(side=tk.LEFT)
+
+        ttk.Label(exp_box, text="Export Format:", font=("Segoe UI", 9, "bold")).pack(anchor=tk.W)
+        ttk.Radiobutton(
+            exp_box,
+            text="🖼️  Lossless PNG Spritesheets / Stages / Music Folders Only (Recommended)",
+            variable=self.export_mode_var,
+            value="files_only",
+        ).pack(anchor=tk.W, pady=1)
+        ttk.Radiobutton(
+            exp_box,
+            text="📄 + 🖼️  Lossless Folders + 300 DPI Artbook PDF",
+            variable=self.export_mode_var,
+            value="both",
+        ).pack(anchor=tk.W, pady=1)
+        ttk.Radiobutton(
+            exp_box,
+            text="📄  300 DPI Artbook PDF Only (Artwork)",
+            variable=self.export_mode_var,
+            value="pdf_only",
+        ).pack(anchor=tk.W, pady=1)
+
+        misc_row = ttk.Frame(exp_box)
+        misc_row.pack(fill=tk.X, pady=(6, 0))
+        ttk.Label(misc_row, text="Audio Convert:").pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Combobox(
+            misc_row,
+            textvariable=self.convert_audio_var,
+            values=["Original", "wav", "ogg", "mp3"],
+            state="readonly",
+            width=9,
+        ).pack(side=tk.LEFT, padx=(0, 10))
+
+        ttk.Label(misc_row, text="Min px:").pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Spinbox(misc_row, from_=8, to=1024, increment=16, textvariable=self.min_size_var, width=5).pack(side=tk.LEFT, padx=(0, 10))
+
+        ttk.Checkbutton(misc_row, text="Overwrite existing", variable=self.overwrite_var).pack(side=tk.LEFT)
+
+        # ==========================================================
+        # 3. BOTTOM PROGRESS & ACTION BAR (Arc Downloader Style)
+        # ==========================================================
+        bot_frame = ttk.Frame(outer)
+        bot_frame.pack(fill=tk.X)
+
+        prog_row = ttk.Frame(bot_frame)
+        prog_row.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(prog_row, textvariable=self.status_var).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Label(prog_row, textvariable=self.pct_var, font=("Segoe UI", 9, "bold")).pack(side=tk.RIGHT)
+
+        self.progress_bar = ttk.Progressbar(bot_frame, variable=self.progress_var, orient=tk.HORIZONTAL, mode="determinate", maximum=100)
+        self.progress_bar.pack(fill=tk.X, pady=(0, 8))
+
+        btn_row = ttk.Frame(bot_frame)
+        btn_row.pack(fill=tk.X)
+
+        self.rip_btn = ttk.Button(
+            btn_row,
+            text="🚀 Rip Selected Steam Game(s)",
+            style="Primary.TButton",
+            command=self._start_rip,
+        )
+        self.rip_btn.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.stop_btn = ttk.Button(
+            btn_row,
+            text="⏹ Stop / Cancel",
+            style="Danger.TButton",
+            command=self._stop_rip,
+            state=tk.DISABLED,
+        )
+        self.stop_btn.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.open_pdf_btn = ttk.Button(
+            btn_row,
+            text="📖 Open Last PDF in Reader",
+            style="Action.TButton",
+            state=tk.DISABLED,
+            command=self._open_last_pdf_in_reader,
+        )
+        self.open_pdf_btn.pack(side=tk.LEFT, padx=4)
+
+        ttk.Button(
+            btn_row,
+            text="🧩 Open Output in Sprite & Anatomy Studio",
+            style="Action.TButton",
+            command=self._open_in_sprite_studio,
+        ).pack(side=tk.LEFT, padx=4)
 
     def apply_theme(self, dark: bool):
         if hasattr(self, "log_text"):
@@ -1855,6 +2519,7 @@ class SteamLibraryRipperPanel:
                 elif kind == "progress":
                     pct, msg = payload
                     self.progress_var.set(pct)
+                    self.pct_var.set(f"{int(pct)}%")
                     if msg:
                         self.status_var.set(msg)
                 elif kind == "scan_done":
@@ -1862,14 +2527,26 @@ class SteamLibraryRipperPanel:
                     self.rescan_btn.configure(state=self.tk.NORMAL)
                     self.games = payload
                     self._populate_tree()
-                    self.status_var.set(f"Found {len(self.games)} installed Steam game(s) across all drives.")
-                    self._append_log(f"[Steam Library] Detected {len(self.games)} installed game(s).")
+                    active_cnt = sum(1 for g in self.games if not g.is_leftover)
+                    leftover_cnt = len(self.games) - active_cnt
+                    self.status_var.set(
+                        f"Found {active_cnt} installed Steam game(s)"
+                        + (f" ({leftover_cnt} uninstalled leftover folders hidden)." if leftover_cnt else ".")
+                    )
+                    self._append_log(f"[Steam Library] Detected {active_cnt} installed game(s), {leftover_cnt} leftover folder(s).")
                 elif kind == "rip_done":
+                    summary, last_pdf, last_out = payload
                     self.is_running = False
                     self.rip_btn.configure(state=self.tk.NORMAL)
                     self.stop_btn.configure(state=self.tk.DISABLED)
                     self.progress_var.set(100)
-                    self.status_var.set(str(payload))
+                    self.pct_var.set("100%")
+                    self.status_var.set(str(summary))
+                    if last_out:
+                        self.last_out_dir = last_out
+                    if last_pdf and Path(last_pdf).is_file():
+                        self.last_pdf_path = Path(last_pdf)
+                        self.open_pdf_btn.configure(state=self.tk.NORMAL)
         except queue.Empty:
             pass
 
@@ -1884,7 +2561,7 @@ class SteamLibraryRipperPanel:
             return
         self.is_scanning = True
         self.rescan_btn.configure(state=self.tk.DISABLED)
-        self.status_var.set("Scanning Steam libraries across all drives...")
+        self.status_var.set("Scanning Steam libraries & checking asset access across all drives...")
 
         def _worker():
             try:
@@ -1912,7 +2589,9 @@ class SteamLibraryRipperPanel:
                 install_dir=p,
                 library_root=p.parent,
                 engines=detect_game_engines(p),
+                is_leftover=False,
             )
+            analyze_game_access(g)
             self.games.insert(0, g)
         self.checked_paths.add(key)
         self._populate_tree()
@@ -1921,33 +2600,61 @@ class SteamLibraryRipperPanel:
     def _populate_tree(self):
         self.tree.delete(*self.tree.get_children())
         q = self.search_var.get().strip().lower()
+        hide_left = bool(self.hide_leftovers_var.get())
+        full_only = bool(self.full_access_only_var.get())
         self.filtered_games = []
         for g in self.games:
-            haystack = f"{g.name} {g.app_id} {' '.join(g.engines)} {g.install_dir}".lower()
+            if hide_left and g.is_leftover:
+                continue
+            if full_only and not (g.has_music_access or g.has_sprite_access):
+                continue
+            haystack = f"{g.name} {g.app_id} {' '.join(g.engines)} {g.access_status} {g.install_dir}".lower()
             if q and q not in haystack:
                 continue
             self.filtered_games.append(g)
             key = str(g.install_dir.resolve()).lower()
             chk = "[✓]" if key in self.checked_paths else "[ ]"
             eng = ", ".join(g.engines[:3]) if g.engines else "Generic"
-            extras_parts = []
-            if g.soundtrack_dirs:
-                extras_parts.append(f"🎵 OST({len(g.soundtrack_dirs)})")
-            if g.library_cache_files:
-                extras_parts.append(f"🖼️ Art({len(g.library_cache_files)})")
-            extras = " ".join(extras_parts) if extras_parts else "—"
             sz = format_size(g.size_bytes) if g.size_bytes else "—"
+            acc = g.access_status or "—"
             self.tree.insert(
                 "",
                 "end",
                 iid=key,
-                values=(chk, g.name, g.app_id or "—", sz, eng, extras, str(g.install_dir)),
+                values=(chk, g.name, acc, eng, sz),
             )
         self._update_count_label()
 
     def _update_count_label(self):
         self.count_lbl.configure(
             text=f"{len(self.filtered_games)} / {len(self.games)} games shown • {len(self.checked_paths)} selected"
+        )
+        self.selection_summary_lbl.configure(text=f"{len(self.checked_paths)} selected")
+
+    def _on_tree_select(self, _event=None):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        iid = sel[0]
+        by_key = {str(g.install_dir.resolve()).lower(): g for g in self.games}
+        g = by_key.get(iid)
+        if not g:
+            return
+        aid = f"AppID {g.app_id}" if g.app_id else "Custom / Un-manifested"
+        self.insp_title_lbl.configure(text=f"{g.name}  ({aid})  —  {g.access_status}")
+        eng_str = ", ".join(g.engines) if g.engines else "None detected"
+        extras = []
+        if g.soundtrack_dirs:
+            extras.append(f"{len(g.soundtrack_dirs)} Steam Soundtrack DLC(s)")
+        if g.library_cache_files:
+            extras.append(f"{len(g.library_cache_files)} Steam Library Art files")
+        extra_line = f" | Steam Extras: {', '.join(extras)}" if extras else ""
+        self.insp_detail_lbl.configure(
+            text=(
+                f"Detected: {eng_str}{extra_line}\n"
+                f"Why / Access: {g.access_note}\n"
+                f"Folder: {g.install_dir}"
+            )
         )
 
     def _toggle_item(self, iid: str):
@@ -1974,6 +2681,13 @@ class SteamLibraryRipperPanel:
         for iid in self.tree.selection():
             self._toggle_item(iid)
 
+    def _select_full_access(self):
+        self.checked_paths.clear()
+        for g in self.filtered_games:
+            if g.has_music_access or g.has_sprite_access:
+                self.checked_paths.add(str(g.install_dir.resolve()).lower())
+        self._populate_tree()
+
     def _select_all(self):
         for g in self.filtered_games:
             key = str(g.install_dir.resolve()).lower()
@@ -1988,7 +2702,6 @@ class SteamLibraryRipperPanel:
         by_key = {str(g.install_dir.resolve()).lower(): g for g in self.games}
         chosen = [by_key[k] for k in self.checked_paths if k in by_key]
         if not chosen:
-            # Fall back to highlighted rows in treeview
             for iid in self.tree.selection():
                 if iid in by_key:
                     chosen.append(by_key[iid])
@@ -2004,6 +2717,43 @@ class SteamLibraryRipperPanel:
             self.on_inspect_in_gallery(target)
         elif cae is not None:
             cae.CapcomArcExtractorWindow(self.app, initial_paths=[target])
+
+    def _open_selected_game_dir(self):
+        chosen = self._get_selected_games()
+        if not chosen:
+            return
+        if os.name == "nt" and chosen[0].install_dir.is_dir():
+            try:
+                os.startfile(str(chosen[0].install_dir))
+            except Exception:
+                pass
+
+    def _open_last_pdf_in_reader(self):
+        if not self.last_pdf_path or not self.last_pdf_path.is_file():
+            return
+        if self.app is not None and hasattr(self.app, "open_in_reader"):
+            self.app.open_in_reader(self.last_pdf_path)
+        elif os.name == "nt":
+            try:
+                os.startfile(str(self.last_pdf_path))
+            except Exception:
+                pass
+
+    def _open_in_sprite_studio(self):
+        target = self.last_out_dir or Path(self.output_dir_var.get().strip() or str(DEFAULT_OUTPUT_ROOT))
+        target.mkdir(parents=True, exist_ok=True)
+        studio_py = DEFAULT_LIBRARY_ROOT / "Sprites" / "sprite_anatomy_studio.py"
+        if studio_py.is_file():
+            try:
+                subprocess.Popen([sys.executable, str(studio_py), str(target)], creationflags=CREATE_NO_WINDOW)
+                return
+            except Exception:
+                pass
+        if os.name == "nt":
+            try:
+                os.startfile(str(target))
+            except Exception:
+                pass
 
     def _browse_output_dir(self):
         folder = self.filedialog.askdirectory(title="Select Output Folder for Steam Game Rips")
@@ -2026,16 +2776,26 @@ class SteamLibraryRipperPanel:
         if not targets:
             self.messagebox.showinfo("No Game Selected", "Check one or more Steam games (or click a game row) to rip.")
             return
-        if not (self.want_music_var.get() or self.want_art_var.get() or self.want_sprites_var.get()):
-            self.messagebox.showwarning("Nothing Selected", "Enable at least one of Music, Artwork, or Spritesheets.")
+        if not (
+            self.want_music_var.get()
+            or self.want_art_var.get()
+            or self.want_sprites_var.get()
+            or self.want_stages_var.get()
+        ):
+            self.messagebox.showwarning("Nothing Selected", "Enable at least one of Music, Artwork, Stages, or Spritesheets.")
             return
 
         out_root = Path(self.output_dir_var.get().strip() or str(DEFAULT_OUTPUT_ROOT))
-        want_music = bool(self.want_music_var.get())
-        want_art = bool(self.want_art_var.get())
-        want_sprites = bool(self.want_sprites_var.get())
+        exp_mode = self.export_mode_var.get()
+        want_music = bool(self.want_music_var.get()) and exp_mode != "pdf_only"
+        want_art = bool(self.want_art_var.get()) or exp_mode == "pdf_only"
+        want_sprites = bool(self.want_sprites_var.get()) and exp_mode != "pdf_only"
+        want_stages = bool(self.want_stages_var.get()) and exp_mode != "pdf_only"
+        stitch_sprites = bool(self.stitch_sprites_var.get())
+        keep_frames = bool(self.keep_frames_var.get())
         include_sfx = bool(self.include_sfx_var.get())
-        make_pdf = bool(self.make_pdf_var.get())
+        make_pdf = exp_mode in ("both", "pdf_only")
+        overwrite = bool(self.overwrite_var.get())
         conv_raw = self.convert_audio_var.get().strip().lower()
         convert_fmt = "" if conv_raw in ("", "original") else conv_raw
         try:
@@ -2048,10 +2808,13 @@ class SteamLibraryRipperPanel:
         self.rip_btn.configure(state=self.tk.DISABLED)
         self.stop_btn.configure(state=self.tk.NORMAL)
         self.progress_var.set(0)
+        self.pct_var.set("0%")
         self.status_var.set(f"Ripping {len(targets)} game(s)...")
 
         def _worker():
-            tot_music = tot_art = tot_sprites = 0
+            tot_music = tot_art = tot_stages = tot_sprites = tot_sheets = 0
+            last_pdf: Path | None = None
+            last_out: Path | None = None
             total_games = len(targets)
             for idx, game in enumerate(targets, 1):
                 if self.cancel_event.is_set():
@@ -2069,9 +2832,13 @@ class SteamLibraryRipperPanel:
                     want_music=want_music,
                     want_artwork=want_art,
                     want_sprites=want_sprites,
+                    want_stages=want_stages,
+                    stitch_spritesheets=stitch_sprites,
+                    keep_individual_frames=keep_frames,
                     include_sfx=include_sfx,
                     convert_audio_fmt=convert_fmt,
                     make_pdf=make_pdf,
+                    overwrite=overwrite,
                     min_image_size=min_px,
                     log_cb=lambda m: self.ui_queue.put(("log", m)),
                     progress_cb=_prog,
@@ -2079,14 +2846,20 @@ class SteamLibraryRipperPanel:
                 )
                 tot_music += st.music_count
                 tot_art += st.artwork_count
+                tot_stages += st.stage_count
                 tot_sprites += st.spritesheet_count
+                tot_sheets += st.sequenced_sheets_built
+                last_out = st.output_dir
+                if st.pdf_path and st.pdf_path.is_file():
+                    last_pdf = st.pdf_path
 
+            sheet_txt = f" ({tot_sheets} move sheets)" if tot_sheets else ""
             summary = (
-                f"Done — {tot_music} music, {tot_art} artwork, {tot_sprites} spritesheets saved to {out_root}"
+                f"Done — {tot_music} music, {tot_art} art, {tot_stages} stages, {tot_sprites} sprites{sheet_txt} -> {out_root}"
                 if not self.cancel_event.is_set()
-                else f"Stopped — {tot_music} music, {tot_art} artwork, {tot_sprites} spritesheets saved."
+                else f"Stopped — {tot_music} music, {tot_art} art, {tot_stages} stages, {tot_sprites} sprites saved."
             )
-            self.ui_queue.put(("rip_done", summary))
+            self.ui_queue.put(("rip_done", (summary, last_pdf, last_out)))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -2241,10 +3014,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--all", action="store_true", help="Extract Music, Artwork, and Spritesheets (default if no filter given).")
     p.add_argument("--music", action="store_true", help="Extract Music / OST / Audio.")
     p.add_argument("--artwork", action="store_true", help="Extract Artwork / Illustrations / Steam Library Art.")
-    p.add_argument("--sprites", action="store_true", help="Extract Spritesheets / Atlases / Frames.")
+    p.add_argument("--sprites", action="store_true", help="Extract Character Spritesheets / Sequenced Move Sheets.")
+    p.add_argument("--stages", action="store_true", help="Extract Stages / Backgrounds / Skyboxes.")
+    p.add_argument("--no-stitch", action="store_true", help="Disable auto-stitching sequential frames into move sprite sheets.")
+    p.add_argument("--keep-frames", action="store_true", help="Keep individual raw frames in Frames/ alongside stitched move sheets.")
     p.add_argument("--include-sfx", action="store_true", help="Include short SFX & voice clips alongside Music.")
-    p.add_argument("--convert-audio", choices=["", "wav", "ogg", "mp3"], default="", help="Auto-convert WEM/FSB/HCA/ADX via vgmstream-cli or ffmpeg.")
+    p.add_argument("--convert-audio", choices=["", "wav", "ogg", "mp3"], default="", help="Auto-convert WEM/FSB/HCA/ADX/XWMA via vgmstream-cli or ffmpeg.")
     p.add_argument("--make-pdf", action="store_true", help="Compile extracted Artwork into a 300 DPI Artbook PDF.")
+    p.add_argument("--overwrite", action="store_true", help="Overwrite existing output files instead of adding _2 suffixes.")
     p.add_argument("--min-image-size", type=int, default=48, help="Minimum width/height in pixels for extracted images (default: 48).")
     p.add_argument("--output", type=str, default=str(DEFAULT_OUTPUT_ROOT), help=f"Output root directory (default: {DEFAULT_OUTPUT_ROOT}).")
     p.add_argument("--dry-run", action="store_true", help="Scan and report counts without writing files.")
@@ -2267,13 +3044,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.list:
         games = discover_all_steam_games(include_engine_scan=True)
-        print(f"Detected {len(games)} installed Steam game(s):\n")
-        for idx, g in enumerate(games, 1):
-            eng = ", ".join(g.engines[:4]) if g.engines else "Generic"
+        active = [g for g in games if not g.is_leftover]
+        print(f"Detected {len(active)} installed Steam game(s) ({len(games) - len(active)} leftover folders hidden):\n")
+        for idx, g in enumerate(active, 1):
+            eng = ", ".join(g.engines[:3]) if g.engines else "Generic"
             sz = format_size(g.size_bytes) if g.size_bytes else ""
             aid = g.app_id or "----"
-            print(f"  [{idx:3d}] {g.name:<46} AppID:{aid:<8} {sz:<10} ({eng})")
-            print(f"        {g.install_dir}")
+            print(f"  [{idx:3d}] {g.name:<44} AppID:{aid:<8} {sz:<9} {g.access_status}")
+            print(f"        Engines: {eng} | {g.install_dir}")
         return 0
 
     target_game: SteamGame | None = None
@@ -2313,11 +3091,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: No installed Steam game matched --game='{args.game}' --appid='{args.appid}'. Run with --list to see installed games.", file=sys.stderr)
             return 1
         target_game.engines = detect_game_engines(target_game.install_dir)
+        analyze_game_access(target_game)
 
-    any_filter = args.music or args.artwork or args.sprites
+    any_filter = args.music or args.artwork or args.sprites or args.stages
     want_music = args.all or args.music or not any_filter
     want_artwork = args.all or args.artwork or not any_filter
     want_sprites = args.all or args.sprites or not any_filter
+    want_stages = args.all or args.stages or not any_filter
 
     rip_game_assets(
         target_game,
@@ -2325,9 +3105,13 @@ def main(argv: list[str] | None = None) -> int:
         want_music=want_music,
         want_artwork=want_artwork,
         want_sprites=want_sprites,
+        want_stages=want_stages,
+        stitch_spritesheets=not args.no_stitch,
+        keep_individual_frames=args.keep_frames,
         include_sfx=args.include_sfx,
         convert_audio_fmt=args.convert_audio,
         make_pdf=args.make_pdf,
+        overwrite=args.overwrite,
         min_image_size=args.min_image_size,
         dry_run=args.dry_run,
     )

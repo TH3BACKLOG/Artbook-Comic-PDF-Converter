@@ -115,7 +115,7 @@ python folder_to_pdf.py "path/to/my_book.pdf" --high-res
 ├── upscale_helper.py             # Smooth Anti-Ringing Page Upscaler (OpenCV CIE-LAB, Tiled ONNX & Real-ESRGAN)
 ├── capcom_arc_extractor.py       # Universal Game Gallery, Sprite & Archive Ripper (.ARC, .MBUNDLE, Unity .BUNDLE, .DDS, #EMB, .PCK)
 ├── capcom_extractor.bat          # Standalone launcher for Game Gallery & Asset Ripper
-├── steam_asset_ripper.py         # Universal Steam Library Music, Artwork & Spritesheet Ripper (CLI & Interactive)
+├── steam_asset_ripper.py         # Universal Steam Library Music, Artwork, Stages & Sequenced Move Spritesheet Ripper (GUI & CLI)
 ├── steam_asset_ripper.bat        # Double-click launcher for Steam Library Asset Ripper
 ├── start.bat                     # Interactive GUI launcher with diagnostics logging
 ├── convert_folders_to_pdf.bat    # Drag-and-drop quick folder converter
