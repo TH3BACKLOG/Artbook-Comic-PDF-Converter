@@ -6,7 +6,7 @@ Provides 1-click top-tab switching across every program in the suite:
 2. 🌐 Translator          - Windows Native OCR + Google Translate + Local Ollama AI scanlation & live preview
 3. 📖 Comic Reader        - Embedded Sumatra-style spread reader with Smooth Upscale 2x & TTS
 4. ✏️ Page Editor         - Embedded visual page rearranger, cover/back-cover setter & PDF compiler
-5. 🕹️ Game Gallery Ripper - Embedded Capcom .ARC, SF30th .MBUNDLE, Unity .BUNDLE, .DDS & #EMB ripper
+5. 🕹️ Game & Steam Ripper - Universal Steam Library Ripper (Music, Artwork, Spritesheets) + Live Gallery Viewer (.ARC, .MBUNDLE, Unity .BUNDLE, .DDS, #EMB)
 6. 🧹 Duplicate Cleaner   - Embedded cross-folder duplicate & superseded 300 DPI Recycle Bin cleaner
 7. 🧩 Sprite & Art Apps   - Direct bridge to Sprite & Anatomy Studio, Aseprite, Photoshop & Clip Studio
 """
@@ -196,6 +196,7 @@ import folder_to_pdf
 import translator
 import dnd_helper
 import capcom_arc_extractor
+import steam_asset_ripper
 
 
 class PDFConverterApp:
@@ -221,6 +222,10 @@ class PDFConverterApp:
 
         # Embedded & popout tool instances
         self.embedded_ripper = None
+        self.embedded_steam_ripper = None
+        self.ripper_sub_notebook = None
+        self.ripper_sub_steam = None
+        self.ripper_sub_gallery = None
         self.embedded_dupes = None
         self.embedded_reader_panel = None
         self.embedded_editor_panel = None
@@ -513,7 +518,13 @@ class PDFConverterApp:
                 self.theme_btn.configure(text="🌙 Dark")
 
         # Propagate theme to embedded and floating tools
-        for child in (self.embedded_ripper, self.embedded_dupes, self.active_dupe_window, self.active_capcom_window):
+        for child in (
+            self.embedded_steam_ripper,
+            self.embedded_ripper,
+            self.embedded_dupes,
+            self.active_dupe_window,
+            self.active_capcom_window,
+        ):
             if child and hasattr(child, "apply_theme"):
                 try:
                     child.apply_theme(dark)
@@ -595,7 +606,7 @@ class PDFConverterApp:
         self.program_notebook.add(self.tab_translator, text=" 🌐 Translator ")
         self.program_notebook.add(self.tab_reader, text=" 📖 Comic Reader ")
         self.program_notebook.add(self.tab_editor, text=" ✏️ Page Editor ")
-        self.program_notebook.add(self.tab_ripper, text=" 🕹️ Game Gallery Ripper ")
+        self.program_notebook.add(self.tab_ripper, text=" 🕹️ Game & Steam Ripper ")
         self.program_notebook.add(self.tab_dupes, text=" 🧹 Duplicate Cleaner ")
         self.program_notebook.add(self.tab_creative, text=" 🧩 Sprite & Art Apps ")
 
@@ -1368,11 +1379,48 @@ class PDFConverterApp:
                 self.sync_translator_queue_from_library(silent=True)
 
     def _ensure_embedded_ripper(self, initial_paths: list[Path] | None = None):
+        if self.ripper_sub_notebook is None:
+            self.ripper_sub_notebook = ttk.Notebook(self.tab_ripper)
+            self.ripper_sub_notebook.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
+
+            self.ripper_sub_steam = ttk.Frame(self.ripper_sub_notebook)
+            self.ripper_sub_gallery = ttk.Frame(self.ripper_sub_notebook)
+
+            self.ripper_sub_notebook.add(
+                self.ripper_sub_steam,
+                text=" 🎮 Steam Library Ripper (Music • Artwork • Spritesheets) ",
+            )
+            self.ripper_sub_notebook.add(
+                self.ripper_sub_gallery,
+                text=" 🖼️ Live Gallery & Sprite Viewer (ARC • Unity • MBUNDLE • DDS) ",
+            )
+
+            def _inspect_in_gallery(game_dir: Path):
+                self._ensure_embedded_gallery_viewer(initial_paths=[game_dir])
+                self.ripper_sub_notebook.select(self.ripper_sub_gallery)
+
+            self.embedded_steam_ripper = steam_asset_ripper.SteamLibraryRipperPanel(
+                self,
+                container=self.ripper_sub_steam,
+                on_inspect_in_gallery=_inspect_in_gallery,
+            )
+
+            def _on_ripper_subtab(_event=None):
+                if self.ripper_sub_notebook.select() == str(self.ripper_sub_gallery):
+                    self._ensure_embedded_gallery_viewer()
+
+            self.ripper_sub_notebook.bind("<<NotebookTabChanged>>", _on_ripper_subtab)
+
+        if initial_paths:
+            self._ensure_embedded_gallery_viewer(initial_paths=initial_paths)
+            self.ripper_sub_notebook.select(self.ripper_sub_gallery)
+
+    def _ensure_embedded_gallery_viewer(self, initial_paths: list[Path] | None = None):
         if self.embedded_ripper is None:
             self.embedded_ripper = capcom_arc_extractor.CapcomArcExtractorWindow(
                 self,
                 initial_paths=initial_paths,
-                container=self.tab_ripper,
+                container=self.ripper_sub_gallery or self.tab_ripper,
             )
         elif initial_paths:
             self.embedded_ripper._load_dropped_or_custom_paths(initial_paths)
@@ -3904,7 +3952,10 @@ class DuplicateManagerWindow:
 def main():
     install_exception_hooks()
     root = tk.Tk()
-    PDFConverterApp(root)
+    app = PDFConverterApp(root)
+    args = [a.lower() for a in sys.argv[1:]]
+    if "--ripper" in args or "--steam" in args:
+        root.after(120, lambda: (app.program_notebook.select(app.tab_ripper), app._ensure_embedded_ripper()))
     root.mainloop()
 
 

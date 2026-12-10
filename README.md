@@ -43,7 +43,7 @@ Includes a **built-in Sumatra-style Comic & Artbook Reader**, **Visual Page Rear
   - Safe disposal to the **Windows Recycle Bin** (`send2trash` + native Windows `SHFileOperationW` fallback), built-in application source/config protection, and strict **Subfolder Preservation Guard** when cleaning source scan folders.
 
 - **🖥️ Unified Top-Tabbed Studio GUI (`gui.py`)**:
-  - **7 Top-Level Program Tabs** for instant 1-click switching across every tool in the suite: **`📚 PDF Converter`**, **`🌐 Translator`**, **`📖 Comic Reader`**, **`✏️ Page Editor`**, **`🕹️ Game Gallery Ripper`**, **`🧹 Duplicate Cleaner`**, and **`🧩 Sprite & Art Apps`** (each with optional `↗ Pop Out Window` support).
+  - **7 Top-Level Program Tabs** for instant 1-click switching across every tool in the suite: **`📚 PDF Converter`**, **`🌐 Translator`**, **`📖 Comic Reader`**, **`✏️ Page Editor`**, **`🕹️ Game & Steam Ripper`** (Steam Library Music/Art/Spritesheet Ripper + Live Gallery Viewer), **`🧹 Duplicate Cleaner`**, and **`🧩 Sprite & Art Apps`** (each with optional `↗ Pop Out Window` support).
   - **🌙 Dark / ☀️ Light Mode** dynamic theme switching, collapsible `📋 Activity Log` drawer, sortable columns across all tables, slim shared dual-progress footer, and automatic `settings.json` persistence.
 
 - **🌐 Ready-to-Use Japanese, Manga & Artbook Translator (`translator.py`)**:

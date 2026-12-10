@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title Artbook and Comic PDF Converter and Translator
+title Artbook, Comic and Steam Game Studio
 
 cd /d "%~dp0"
 if not exist "%~dp0logs" mkdir "%~dp0logs"
@@ -73,7 +73,7 @@ exit /b 1
 echo [%DATE% %TIME%] Using Python interpreter: %PY_CMD% >> "%STARTUP_LOG%"
 
 :: Check dependencies
-%PY_CMD% -c "import PIL, pypdfium2, img2pdf, send2trash, windnd" >nul 2>&1
+%PY_CMD% -c "import PIL, pypdfium2, img2pdf, send2trash, windnd, py7zr" >nul 2>&1
 if not errorlevel 1 goto :LAUNCH_GUI
 
 echo [*] Installing missing packages (Pillow, pypdfium2, img2pdf, send2trash, windnd, py7zr)...
@@ -97,7 +97,7 @@ exit /b 1
 
 :LAUNCH_GUI
 echo [%DATE% %TIME%] Launching GUI application... >> "%STARTUP_LOG%"
-%PY_CMD% "%~dp0gui.py" 2>> "%LOG_FILE%"
+%PY_CMD% "%~dp0gui.py" %* 2>> "%LOG_FILE%"
 set "ERR_CODE=%ERRORLEVEL%"
 
 if "%ERR_CODE%"=="0" (

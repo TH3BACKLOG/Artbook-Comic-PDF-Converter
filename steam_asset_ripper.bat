@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title Steam Library Asset Ripper (Music, Artwork & Spritesheets)
+title Steam Library Asset Ripper (Music, Artwork and Spritesheets)
 
 cd /d "%~dp0"
 if not exist "%~dp0logs" mkdir "%~dp0logs"
