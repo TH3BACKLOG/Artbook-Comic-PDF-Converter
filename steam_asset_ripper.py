@@ -414,7 +414,19 @@ def detect_game_engines(game_dir: Path, max_depth: int = 3) -> list[str]:
                 elif ext in (".ucas", ".utoc"):
                     add("Unreal IoStore (Encrypted)")
                 elif ext == ".pak":
-                    add("Unreal/PAK")
+                    try:
+                        with open(root_p / fn, "rb") as f:
+                            magic = f.read(4)
+                    except Exception:
+                        magic = b""
+                    if magic == b"KPKA":
+                        add("Capcom RE Engine (.pak)")
+                    elif magic == b"PK\x03\x04":
+                        add("ZIP/PAK Archive")
+                    elif "paks" in str(root_p).lower() or "content" in str(root_p).lower() or "Unreal" in seen:
+                        add("Unreal/PAK")
+                    else:
+                        add("Proprietary (.pak)")
                 elif ext == ".pk":
                     try:
                         with open(root_p / fn, "rb") as f:
@@ -512,7 +524,7 @@ def analyze_game_access(game: SteamGame) -> None:
     has_sprites = bool(eng & sprite_engines)
     has_stages = has_sprites
 
-    encrypted_tags = [e for e in game.engines if "Encrypted" in e or "Proprietary" in e]
+    encrypted_tags = [e for e in game.engines if "Encrypted" in e or "Proprietary" in e or "RE Engine" in e]
     is_ue_only = ("Unreal" in eng or "Unreal/PAK" in eng) and not (has_music or has_sprites)
 
     game.has_music_access = has_music
@@ -521,21 +533,29 @@ def analyze_game_access(game: SteamGame) -> None:
 
     if encrypted_tags and not has_music and not has_sprites:
         tag_str = ", ".join(encrypted_tags)
-        game.access_status = "🔒 Encrypted (Steam Art Only)"
-        if "SUPK" in tag_str:
+        if "RE Engine" in tag_str:
+            game.access_status = "🔒 RE Engine (.pak)"
             game.access_note = (
-                "Packed inside encrypted 3goo SUPK archive (.pk). Raw music & sprites cannot be "
-                "read without the proprietary decryption key; Steam Library Artwork is still accessible."
+                "Capcom RE Engine KPKA archive (.pak). Not compatible with FModel (Unreal-only); "
+                "requires RE Engine tools (REE.PAK / REtool) + filename list. Steam Library Artwork is still accessible."
+            )
+        elif "SUPK" in tag_str:
+            game.access_status = "🔒 Encrypted (Steam Art Only)"
+            game.access_note = (
+                "Packed inside encrypted 3goo SUPK archive (.pk). Not compatible with FModel (Unreal-only). "
+                "Raw music & sprites require the SUPK key or GPU capture (RenderDoc); Steam Library Artwork is still accessible."
             )
         elif "IoStore" in tag_str:
+            game.access_status = "🔒 Encrypted (Steam Art Only)"
             game.access_note = (
-                "Unreal Engine 4/5 IoStore (.ucas/.utoc) encrypted archive. Requires game-specific "
-                "AES decryption key + FModel/UECastoc; Steam Library Artwork is still accessible."
+                "Unreal Engine 4/5 IoStore (.ucas/.utoc) encrypted archive. Open in FModel (point to Content\\Paks) "
+                "with the game's AES key; Steam Library Artwork is still accessible."
             )
         else:
+            game.access_status = "🔒 Encrypted (Steam Art Only)"
             game.access_note = (
-                f"Proprietary/encrypted container ({tag_str}). Direct music/sprite access is locked; "
-                "Steam Library Artwork is still accessible."
+                f"Proprietary/encrypted container ({tag_str}). Not compatible with FModel (Unreal-only). "
+                "Direct music/sprite access is locked; Steam Library Artwork is still accessible."
             )
     elif is_ue_only:
         game.access_status = "🔒 Unreal PAK (AES/Cooked)"
@@ -2782,7 +2802,67 @@ class SteamLibraryRipperPanel:
             except Exception:
                 pass
 
+    def _find_unreal_paks_dir(self, game_dir: Path) -> Optional[Path]:
+        """Locate an Unreal Engine game's Content\\Paks directory (if present)."""
+        try:
+            for root, dirs, files in os.walk(game_dir):
+                root_p = Path(root)
+                try:
+                    depth = len(root_p.relative_to(game_dir).parts)
+                except ValueError:
+                    depth = 0
+                if depth > 4:
+                    dirs[:] = []
+                    continue
+                dirs[:] = [d for d in dirs if d.lower() not in SKIP_DIR_NAMES]
+                if root_p.name.lower() == "paks" and root_p.parent.name.lower() == "content":
+                    return root_p
+                for fn in files:
+                    if fn.lower().endswith((".utoc", ".ucas")):
+                        return root_p
+        except Exception:
+            pass
+        return None
+
     def _launch_fmodel(self):
+        # Check whether the currently selected game is actually Unreal Engine
+        chosen = self._get_selected_games()
+        paks_dir: Optional[Path] = None
+        if len(chosen) == 1:
+            g = chosen[0]
+            eng_set = set(g.engines)
+            is_unreal = bool(eng_set & {"Unreal", "Unreal/PAK", "Unreal IoStore (Encrypted)"})
+            if is_unreal:
+                paks_dir = self._find_unreal_paks_dir(g.install_dir)
+            else:
+                eng_label = ", ".join(g.engines[:3]) if g.engines else "Unknown format"
+                if "SUPK" in eng_label:
+                    hint = (
+                        "This game uses a proprietary encrypted 3goo SUPK archive (.pk), not Unreal Engine.\n"
+                        "To capture its decrypted sprites/textures, use RenderDoc (GPU frame capture)."
+                    )
+                elif "RE Engine" in eng_label:
+                    hint = (
+                        "This game uses Capcom's RE Engine (KPKA .pak), not Unreal Engine.\n"
+                        "Use RE Engine tools (REE.PAK / REtool) instead of FModel."
+                    )
+                elif g.has_music_access or g.has_sprite_access:
+                    hint = (
+                        "This game is already directly supported by the built-in Rip button — "
+                        "you don't need FModel for it."
+                    )
+                else:
+                    hint = "FModel only loads Unreal Engine (.pak / .utoc / .ucas) directories."
+                proceed = self.messagebox.askyesno(
+                    "Not an Unreal Engine Game",
+                    f"'{g.name}' is detected as: {eng_label}\n\n"
+                    f"{hint}\n\n"
+                    "FModel will not load this game's directory.\n"
+                    "Open FModel anyway (e.g. for another Unreal Engine game)?",
+                )
+                if not proceed:
+                    return
+
         fmodel = find_fmodel_exe()
         if not fmodel:
             if self.messagebox.askyesno(
@@ -2800,7 +2880,7 @@ class SteamLibraryRipperPanel:
                         self.after(0, lambda e=exc: self.messagebox.showerror("FModel Download Error", str(e)))
                         return
                     if exe and exe.is_file():
-                        self.after(0, lambda p=exe: self._start_fmodel_process(p))
+                        self.after(0, lambda p=exe: self._start_fmodel_process(p, paks_dir))
                     else:
                         self.after(
                             0,
@@ -2814,9 +2894,17 @@ class SteamLibraryRipperPanel:
 
                 threading.Thread(target=_dl_worker, daemon=True).start()
             return
-        self._start_fmodel_process(fmodel)
+        self._start_fmodel_process(fmodel, paks_dir)
 
-    def _start_fmodel_process(self, fmodel: Path):
+    def _start_fmodel_process(self, fmodel: Path, paks_dir: Optional[Path] = None):
+        if paks_dir and paks_dir.is_dir():
+            try:
+                self.clipboard_clear()
+                self.clipboard_append(str(paks_dir))
+                self.update_idletasks()
+                self._append_log(f"[FModel] Copied Unreal Paks path to clipboard (Ctrl+V in FModel): {paks_dir}")
+            except Exception:
+                pass
         try:
             subprocess.Popen([str(fmodel)], cwd=str(fmodel.parent))
             self._append_log(f"[FModel] Launched {fmodel}")
