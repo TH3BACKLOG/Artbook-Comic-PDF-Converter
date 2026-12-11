@@ -216,6 +216,8 @@ def find_external_audio_tool(name: str) -> Path | None:
         return Path(found)
     if os.name == "nt":
         candidates = [
+            APP_DIR / "tools" / "vgmstream" / f"{name}.exe",
+            APP_DIR / "tools" / "ffmpeg" / "bin" / f"{name}.exe",
             APP_DIR / "tools" / f"{name}.exe",
             APP_DIR / f"{name}.exe",
             Path(r"C:\Program Files\ffmpeg\bin") / f"{name}.exe",
@@ -226,6 +228,20 @@ def find_external_audio_tool(name: str) -> Path | None:
             if c.is_file():
                 return c
     return None
+
+
+def find_fmodel_exe() -> Path | None:
+    """Locate installed FModel.exe for Unreal Engine 4/5 (.pak / .ucas / .utoc) extraction."""
+    candidates = [
+        APP_DIR / "tools" / "FModel" / "FModel.exe",
+        APP_DIR / "tools" / "FModel.exe",
+        Path(r"C:\Tools\FModel\FModel.exe"),
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c
+    found = shutil.which("FModel")
+    return Path(found) if found else None
 
 
 # ---------------------------------------------------------------------------
@@ -1551,6 +1567,7 @@ def assemble_sequenced_spritesheets(
     sprite_root: Path,
     *,
     keep_individual_frames: bool = False,
+    master_character_sheet: bool = True,
     max_sheet_width: int = 4096,
     max_frames_per_sheet: int = 120,
     pad: int = 4,
@@ -1562,16 +1579,16 @@ def assemble_sequenced_spritesheets(
     aligned transparent PNG sprite sheets (The Spriters Resource style) ready
     for Aseprite, Photoshop, and Sprite & Anatomy Studio.
 
-    - Moves with <= 12 frames become a crisp 1-row horizontal strip.
-    - Larger character dumps wrap cleanly into rows (capped at <= 4096px wide)
-      and split into numbered parts if > 120 frames.
+    - Each move/sequence becomes a crisp horizontal strip (or wrapped rows).
+    - When master_character_sheet=True and a character folder has 2+ move strips,
+      also stacks all moves row-by-row into a single tall Master Character Sprite Sheet
+      ('<Folder>_MASTER_SHEET.png', classic fighting-game sheet layout).
     - Returns the number of sequenced sprite sheets created.
     """
     if not sprite_root.is_dir():
         return 0
 
     sheets_built = 0
-    # Process each subfolder under Spritesheets/ independently
     folders = [sprite_root] + [p for p in sorted(sprite_root.rglob("*")) if p.is_dir() and p.name.lower() != "frames"]
 
     for folder in folders:
@@ -1579,7 +1596,10 @@ def assemble_sequenced_spritesheets(
             break
         pngs = [
             p for p in sorted(folder.iterdir())
-            if p.is_file() and p.suffix.lower() == ".png" and not p.stem.lower().endswith("_sheet")
+            if p.is_file()
+            and p.suffix.lower() == ".png"
+            and not p.stem.lower().endswith("_sheet")
+            and not p.stem.lower().endswith("_master_sheet")
         ]
         if len(pngs) < 2:
             continue
@@ -1592,6 +1612,7 @@ def assemble_sequenced_spritesheets(
             seq_key, frame_num = parsed
             groups.setdefault(seq_key, []).append((frame_num, p))
 
+        folder_move_sheets: list[Path] = []
         for seq_key, items in sorted(groups.items()):
             if cancel_event is not None and cancel_event.is_set():
                 break
@@ -1599,14 +1620,12 @@ def assemble_sequenced_spritesheets(
                 continue
             items.sort(key=lambda t: (t[0], t[1].name.lower()))
 
-            # Split huge character dumps into manageable parts
             total_parts = (len(items) + max_frames_per_sheet - 1) // max_frames_per_sheet
             for part_idx in range(total_parts):
                 if cancel_event is not None and cancel_event.is_set():
                     break
                 chunk = items[part_idx * max_frames_per_sheet : (part_idx + 1) * max_frames_per_sheet]
 
-                # Load & tight-crop transparent borders while preserving baseline alignment
                 frames_rgba: list[Image.Image] = []
                 frame_paths_used: list[Path] = []
                 max_w = 0
@@ -1634,7 +1653,6 @@ def assemble_sequenced_spritesheets(
                     cell_w = max_w + pad * 2
                     cell_h = max_h + pad * 2
 
-                    # <= 12 frames: single horizontal move strip (classic fighting game move sheet!)
                     if len(frames_rgba) <= 12 and (len(frames_rgba) * cell_w) <= max_sheet_width:
                         cols = len(frames_rgba)
                     else:
@@ -1648,7 +1666,6 @@ def assemble_sequenced_spritesheets(
                         for i, fr in enumerate(frames_rgba):
                             r = i // cols
                             c = i % cols
-                            # Bottom-center align inside the uniform cell so character feet stay level
                             x = c * cell_w + (cell_w - fr.width) // 2
                             y = r * cell_h + (cell_h - pad - fr.height)
                             sheet.paste(fr, (x, y), fr)
@@ -1657,11 +1674,11 @@ def assemble_sequenced_spritesheets(
                         out_name = f"{sanitize_filename(seq_key)}{part_suffix}_sheet.png"
                         out_path = folder / out_name
                         sheet.save(out_path, format="PNG")
+                        folder_move_sheets.append(out_path)
                         sheets_built += 1
                     finally:
                         sheet.close()
 
-                    # Clean up or archive individual raw frames
                     if keep_individual_frames:
                         frames_sub = folder / "Frames" / sanitize_filename(seq_key)
                         frames_sub.mkdir(parents=True, exist_ok=True)
@@ -1682,6 +1699,41 @@ def assemble_sequenced_spritesheets(
                             fr.close()
                         except Exception:
                             pass
+
+        # Stack all move strips for this character into 1 tall Master Character Sprite Sheet
+        if master_character_sheet and len(folder_move_sheets) >= 2 and not (cancel_event and cancel_event.is_set()):
+            strips: list[Image.Image] = []
+            try:
+                max_sw = 0
+                total_sh = pad
+                for sp in folder_move_sheets:
+                    try:
+                        with Image.open(sp) as sim:
+                            s_rgba = sim.convert("RGBA")
+                            strips.append(s_rgba)
+                            if s_rgba.width > max_sw:
+                                max_sw = s_rgba.width
+                            total_sh += s_rgba.height + pad
+                    except Exception:
+                        continue
+                if len(strips) >= 2 and max_sw > 0 and total_sh <= 32768:
+                    master = Image.new("RGBA", (max_sw + pad * 2, total_sh), (0, 0, 0, 0))
+                    try:
+                        cy = pad
+                        for s_rgba in strips:
+                            master.paste(s_rgba, (pad, cy), s_rgba)
+                            cy += s_rgba.height + pad
+                        m_name = f"{sanitize_filename(folder.name)}_MASTER_SHEET.png"
+                        master.save(folder / m_name, format="PNG")
+                        sheets_built += 1
+                    finally:
+                        master.close()
+            finally:
+                for s_rgba in strips:
+                    try:
+                        s_rgba.close()
+                    except Exception:
+                        pass
 
     if sheets_built > 0:
         log_cb(f"  [+] Assembled {sheets_built} sequenced move/character sprite sheet(s) in {sprite_root.name}/")
@@ -2239,7 +2291,8 @@ class SteamLibraryRipperPanel:
 
         self.export_mode_var = tk.StringVar(value="files_only")  # files_only | both | pdf_only
         self.overwrite_var = tk.BooleanVar(value=False)
-        self.convert_audio_var = tk.StringVar(value="Original")
+        default_conv = "wav" if find_external_audio_tool("vgmstream-cli") else "Original"
+        self.convert_audio_var = tk.StringVar(value=default_conv)
         self.min_size_var = tk.IntVar(value=48)
 
         default_out = DEFAULT_OUTPUT_ROOT
@@ -2373,6 +2426,7 @@ class SteamLibraryRipperPanel:
         insp_btns = ttk.Frame(insp_box)
         insp_btns.pack(fill=tk.X, pady=(0, 5))
         ttk.Button(insp_btns, text="🔍 Open in Live Gallery", command=self._inspect_selected_in_gallery).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(insp_btns, text="🔓 Launch FModel (UE4/UE5)", command=self._launch_fmodel).pack(side=tk.LEFT, padx=2)
         ttk.Button(insp_btns, text="📂 Open Game Folder", command=self._open_selected_game_dir).pack(side=tk.LEFT, padx=2)
 
         log_wrap = ttk.Frame(insp_box)
@@ -2727,6 +2781,22 @@ class SteamLibraryRipperPanel:
                 os.startfile(str(chosen[0].install_dir))
             except Exception:
                 pass
+
+    def _launch_fmodel(self):
+        fmodel = find_fmodel_exe()
+        if not fmodel:
+            self.messagebox.showinfo(
+                "FModel Not Found",
+                "FModel.exe was not found in tools\\FModel\\.\n\n"
+                "Download the latest FModel.zip from https://github.com/4sval/FModel/releases "
+                "and extract it into tools\\FModel\\.",
+            )
+            return
+        try:
+            subprocess.Popen([str(fmodel)], cwd=str(fmodel.parent))
+            self._append_log(f"[FModel] Launched {fmodel}")
+        except Exception as exc:
+            self.messagebox.showerror("FModel Launch Error", f"Could not launch FModel:\n{exc}")
 
     def _open_last_pdf_in_reader(self):
         if not self.last_pdf_path or not self.last_pdf_path.is_file():
