@@ -41,11 +41,12 @@
 
 ## 3. Architecture & File Breakdown
 
-### `start.bat` (Interactive Launcher)
-- Primary entry point for GUI.
-- Uses explicit label jumping (`goto :FOUND_PYTHON`, `:LAUNCH_GUI`) to prevent CMD variable expansion syntax bugs.
+### `start.bat` (Interactive Launcher) & `install_tools.py` (Portable Tool Bootstrapper)
+- Primary entry point for GUI; fully portable when copied or freshly cloned to another Windows PC/laptop.
+- Uses explicit label jumping (`goto :FOUND_PYTHON`, `:CHECK_TOOLS`, `:LAUNCH_GUI`) to prevent CMD variable expansion syntax bugs.
 - Bypasses WindowsApps stub by probing `C:\Python314\python.exe`, `py -3`, `py`, then system paths.
-- Auto-verifies/installs core packages (`PIL`, `pypdfium2`, `img2pdf`, `send2trash`, `windnd`, `py7zr`).
+- Auto-verifies/installs core packages (`PIL`, `pypdfium2`, `img2pdf`, `send2trash`, `windnd`, `py7zr`, `numpy`, `opencv-python-headless`).
+- Checks `tools\FModel\FModel.exe` and `tools\vgmstream\vgmstream-cli.exe` on startup: skips immediately if present, or automatically downloads them via `install_tools.py --non-blocking` (pure stdlib, graceful offline fallback) and prepends both folders to `PATH` for the session.
 - Automatically initializes `logs\` directory and auto-truncates oversized `logs\error.log` files (`> 10 MB`).
 - Logs launches to `logs\startup.log`, captures non-zero exit codes into `logs\error.log`, and pauses on failure.
 

@@ -75,8 +75,8 @@ Includes a **built-in Sumatra-style Comic & Artbook Reader**, **Visual Page Rear
   pip install -r requirements.txt
   ```
 
-### 2. Launch Desktop GUI
-Double-click **`start.bat`** or run:
+### 2. Launch Desktop GUI (Portable & Auto-Setup)
+Double-click **`start.bat`** (automatically installs missing Python packages and portable ripping tools `tools/FModel` + `tools/vgmstream` via `install_tools.py` when moved or cloned to a new PC/laptop), or run:
 ```bash
 python gui.py
 ```

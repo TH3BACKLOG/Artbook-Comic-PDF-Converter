@@ -72,17 +72,17 @@ exit /b 1
 :FOUND_PYTHON
 echo [%DATE% %TIME%] Using Python interpreter: %PY_CMD% >> "%STARTUP_LOG%"
 
-:: Check dependencies
-%PY_CMD% -c "import PIL, pypdfium2, img2pdf, send2trash, windnd, py7zr" >nul 2>&1
-if not errorlevel 1 goto :LAUNCH_GUI
+:: Check core dependencies
+%PY_CMD% -c "import PIL, pypdfium2, img2pdf, send2trash, windnd, py7zr, numpy, cv2" >nul 2>&1
+if not errorlevel 1 goto :CHECK_TOOLS
 
-echo [*] Installing missing packages (Pillow, pypdfium2, img2pdf, send2trash, windnd, py7zr)...
+echo [*] Installing missing packages (Pillow, pypdfium2, img2pdf, send2trash, windnd, py7zr, numpy, opencv)...
 echo [%DATE% %TIME%] Installing core packages... >> "%STARTUP_LOG%"
-%PY_CMD% -m pip install pillow pypdfium2 img2pdf send2trash windnd py7zr >> "%STARTUP_LOG%" 2>&1
+%PY_CMD% -m pip install pillow pypdfium2 img2pdf send2trash windnd py7zr numpy opencv-python-headless >> "%STARTUP_LOG%" 2>&1
 
-:: Verify core dependencies
+:: Verify essential core dependencies
 %PY_CMD% -c "import PIL, pypdfium2" >nul 2>&1
-if not errorlevel 1 goto :LAUNCH_GUI
+if not errorlevel 1 goto :CHECK_TOOLS
 
 echo [%DATE% %TIME%] ERROR: Dependencies Pillow or pypdfium2 failed to load. >> "%LOG_FILE%"
 echo.
@@ -94,6 +94,23 @@ echo ======================================================================
 echo.
 pause
 exit /b 1
+
+:CHECK_TOOLS
+:: Auto-provision portable ripping tools (FModel + vgmstream-cli) if missing (e.g. fresh copy/clone on laptop)
+set "NEED_TOOLS=0"
+if not exist "%~dp0tools\FModel\FModel.exe" set "NEED_TOOLS=1"
+if not exist "%~dp0tools\vgmstream\vgmstream-cli.exe" set "NEED_TOOLS=1"
+if "%NEED_TOOLS%"=="1" (
+    if exist "%~dp0install_tools.py" (
+        echo [*] Setting up portable ripping tools - FModel and vgmstream-cli...
+        echo [%DATE% %TIME%] Bootstrapping missing portable tools... >> "%STARTUP_LOG%"
+        %PY_CMD% "%~dp0install_tools.py" --non-blocking >> "%STARTUP_LOG%" 2>&1
+    )
+)
+
+:: Expose bundled tools\ folders on PATH for this session (portable across drives/PCs)
+if exist "%~dp0tools\vgmstream" set "PATH=%~dp0tools\vgmstream;%PATH%"
+if exist "%~dp0tools\FModel" set "PATH=%~dp0tools\FModel;%PATH%"
 
 :LAUNCH_GUI
 echo [%DATE% %TIME%] Launching GUI application... >> "%STARTUP_LOG%"

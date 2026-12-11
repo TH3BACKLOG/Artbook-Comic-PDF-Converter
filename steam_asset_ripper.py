@@ -2785,13 +2785,38 @@ class SteamLibraryRipperPanel:
     def _launch_fmodel(self):
         fmodel = find_fmodel_exe()
         if not fmodel:
-            self.messagebox.showinfo(
-                "FModel Not Found",
+            if self.messagebox.askyesno(
+                "Install FModel?",
                 "FModel.exe was not found in tools\\FModel\\.\n\n"
-                "Download the latest FModel.zip from https://github.com/4sval/FModel/releases "
-                "and extract it into tools\\FModel\\.",
-            )
+                "Would you like to download and install FModel automatically into tools\\FModel\\ now?",
+            ):
+                self._append_log("[FModel] Downloading FModel into tools\\FModel\\...")
+
+                def _dl_worker():
+                    try:
+                        import install_tools
+                        exe = install_tools.ensure_fmodel(log=lambda m: self.after(0, lambda msg=m: self._append_log(msg)))
+                    except Exception as exc:
+                        self.after(0, lambda e=exc: self.messagebox.showerror("FModel Download Error", str(e)))
+                        return
+                    if exe and exe.is_file():
+                        self.after(0, lambda p=exe: self._start_fmodel_process(p))
+                    else:
+                        self.after(
+                            0,
+                            lambda: self.messagebox.showwarning(
+                                "FModel Download Failed",
+                                "Could not download FModel automatically (check internet connection).\n\n"
+                                "You can also download FModel.zip manually from https://github.com/4sval/FModel/releases "
+                                "and extract it into tools\\FModel\\.",
+                            ),
+                        )
+
+                threading.Thread(target=_dl_worker, daemon=True).start()
             return
+        self._start_fmodel_process(fmodel)
+
+    def _start_fmodel_process(self, fmodel: Path):
         try:
             subprocess.Popen([str(fmodel)], cwd=str(fmodel.parent))
             self._append_log(f"[FModel] Launched {fmodel}")

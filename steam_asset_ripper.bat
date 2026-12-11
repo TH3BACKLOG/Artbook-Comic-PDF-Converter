@@ -44,6 +44,19 @@ pause
 exit /b 1
 
 :FOUND_PYTHON
+:: Auto-provision portable tools (FModel + vgmstream-cli) if missing on a new machine
+set "NEED_TOOLS=0"
+if not exist "%~dp0tools\FModel\FModel.exe" set "NEED_TOOLS=1"
+if not exist "%~dp0tools\vgmstream\vgmstream-cli.exe" set "NEED_TOOLS=1"
+if "%NEED_TOOLS%"=="1" (
+    if exist "%~dp0install_tools.py" (
+        echo [*] Setting up portable ripping tools - FModel and vgmstream-cli...
+        %PY_CMD% "%~dp0install_tools.py" --non-blocking
+    )
+)
+if exist "%~dp0tools\vgmstream" set "PATH=%~dp0tools\vgmstream;%PATH%"
+if exist "%~dp0tools\FModel" set "PATH=%~dp0tools\FModel;%PATH%"
+
 %PY_CMD% "%~dp0steam_asset_ripper.py" %*
 set "ERR_CODE=%ERRORLEVEL%"
 
